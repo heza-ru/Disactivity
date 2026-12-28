@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "slave-popup",
+  "description": "Capability for the mini session popup",
+  "windows": [
+    "slave-popup"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-minimize",
+    "core:window:allow-start-dragging"
+  ]
+}

@@ -4,12 +4,14 @@
   },
   "search": {
     "placeholder": "Buscar juegos por nombre o ID...",
-    "button": "Buscar"
+    "button": "Buscar",
+    "clear": "Borrar búsqueda"
   },
   "actions": {
     "refresh": "Actualizar",
     "run": "Ejecutar",
-    "stop": "Detener"
+    "stop": "Detener",
+    "retry": "Reintentar"
   },
   "loading": {
     "games": "Cargando juegos...",
@@ -50,10 +52,13 @@
     "customNamePlaceholder": "p. ej. Mi Juego",
     "customExe": "Nombre del ejecutable",
     "customExePlaceholder": "p. ej. mijuego.exe",
-    "customExeHint": "El nombre exacto del .exe que será detectado cuando el proceso esté en ejecución.",
+    "customExeHint": "El nombre del .exe que busca Discord. La extensión se añade si la omites.",
     "customAdded": "Juego personalizado añadido",
     "customDeleted": "Juego personalizado eliminado",
-    "deleteCustom": "Eliminar juego personalizado"
+    "deleteCustom": "Eliminar juego personalizado",
+    "runViaSteam": "Ejecutar mediante biblioteca de Steam",
+    "steamOnly": "Se detecta a través de tu biblioteca de Steam. Steam debe estar instalado.",
+    "played": "· {{time}} jugado"
   },
   "gameDetails": {
     "open": "Ver detalles de {{name}}",
@@ -89,16 +94,24 @@
     "noGames": "No hay juegos para mostrar"
   },
   "emptyState": {
-    "noGamesFound": "No se encontraron juegos que coincidan con tu búsqueda."
+    "noGamesFound": "No se encontraron juegos que coincidan con tu búsqueda.",
+    "all": "La lista de juegos está vacía. Actualízala para volver a intentarlo.",
+    "running": "No hay nada en ejecución.",
+    "favorites": "Aún no hay favoritos. Usa la estrella de un juego para guardarlo aquí.",
+    "custom": "Aún no hay juegos personalizados. Añade uno con el botón +.",
+    "steam": "No hay juegos solo de Steam en la lista. Actualízala para cargarlos.",
+    "showAll": "Mostrar todos los juegos",
+    "loadFailed": "No se pudo descargar la lista de juegos. Comprueba tu conexión."
   },
   "shortcuts": {
-    "hint": "Atajo: Pulsa / o Ctrl+F para buscar · Escape para limpiar"
+    "hint": "Ctrl+K para comandos · / para buscar · Ctrl+1–5 para cambiar de pestaña"
   },
   "nav": {
     "home": "Inicio",
     "settings": "Ajustes",
     "remote": "Remoto",
-    "about": "Acerca de"
+    "about": "Acerca de",
+    "activity": "Actividad"
   },
   "remote": {
     "title": "Control Remoto Móvil",
@@ -113,18 +126,22 @@
     "pinPlaceholder": "PIN de 4 dígitos",
     "connectFrom": "Conéctate desde tu dispositivo",
     "connectHint": "Abre el enlace copiado en el móvil (misma Wi‑Fi que el PC). Si usas PIN, el enlace lo incluye para autenticar. También puedes añadir ?pin= en la URL.",
-    "copy": "Copiar"
+    "copy": "Copiar",
+    "noPin": "Sin un PIN, cualquiera en tu red puede controlar la aplicación."
   },
   "home": {
     "recentlyPlayed": "Jugado Recientemente",
-    "allGames": "Todos los Juegos"
+    "allGames": "Todos los Juegos",
+    "surprise": "Sorpréndeme",
+    "results": "Resultados"
   },
   "discovery": {
     "trending": "Tendencias",
     "newReleases": "Novedades",
     "setupTitle": "Descubre Juegos",
     "setupDesc": "Las tendencias y novedades usan FreeToGame. Añade una clave RAWG en los ajustes Avanzados para datos de mayor calidad.",
-    "configure": "Configurar"
+    "configure": "Configurar",
+    "inLibrary": "En la biblioteca"
   },
   "apiKeys": {
     "title": "API y Descubrimiento",
@@ -136,7 +153,9 @@
     "igdbDesc": "Añade géneros, fechas de lanzamiento, puntuaciones y descripciones en los detalles. Obtén credenciales en dev.twitch.tv.",
     "save": "Guardar Claves API",
     "saved": "Claves API guardadas",
-    "storageNote": "Las claves se almacenan localmente en tu directorio de configuración y nunca se envían a ningún servidor externo."
+    "storageNote": "Las claves se guardan en el almacén de credenciales del sistema y solo se envían al servicio al que pertenecen.",
+    "show": "Mostrar",
+    "hide": "Ocultar"
   },
   "settings": {
     "title": "Ajustes",
@@ -172,11 +191,18 @@
     "ideWatcher": "Actividad del IDE",
     "ideWatcherDesc": "Mostrar el archivo y proyecto actual en tu estado de actividad cuando VS Code o IDEs de JetBrains estén abiertos.",
     "mediaClientId": "Client ID de App para música",
-    "mediaClientIdDesc": "Client ID de tu aplicación para mostrar el estado musical.",
+    "mediaClientIdDesc": "Client ID de tu aplicación para mostrar el estado musical. Déjalo vacío para usar el integrado.",
     "ideClientId": "Client ID de App para IDE",
-    "ideClientIdDesc": "Client ID de tu aplicación para mostrar la actividad del IDE.",
+    "ideClientIdDesc": "Client ID de tu aplicación para mostrar la actividad del IDE. Déjalo vacío para usar el integrado.",
     "scheduleWatcher": "Perfiles programados",
-    "scheduleWatcherDesc": "Cambiar automáticamente el perfil de presencia según un horario."
+    "scheduleWatcherDesc": "Cambiar automáticamente el perfil de presencia según un horario.",
+    "theme": "Tema",
+    "themeSystem": "Igual que el sistema",
+    "themeLight": "Claro",
+    "themeDark": "Oscuro",
+    "language": "Idioma",
+    "miniPopup": "Miniventana",
+    "miniPopupDesc": "Muestra una pequeña ventana siempre visible con el temporizador mientras hay juegos en ejecución."
   },
   "schedules": {
     "title": "Perfiles Programados",
@@ -203,13 +229,25 @@
     "enabled": "Activado",
     "profile": "Perfil",
     "selectProfile": "Seleccionar perfil",
-    "sun": "Dom", "mon": "Lun", "tue": "Mar", "wed": "Mié",
-    "thu": "Jue", "fri": "Vie", "sat": "Sáb",
+    "sun": "Dom",
+    "mon": "Lun",
+    "tue": "Mar",
+    "wed": "Mié",
+    "thu": "Jue",
+    "fri": "Vie",
+    "sat": "Sáb",
     "activeNow": "Activo ahora",
     "saved": "Perfil guardado",
     "deleted": "Eliminado",
     "addProfileTitle": "Añadir Perfil",
-    "editProfileTitle": "Editar Perfil"
+    "editProfileTitle": "Editar Perfil",
+    "profiles": "Perfiles",
+    "schedules": "Horarios",
+    "editItem": "Editar {{name}}",
+    "deleteItem": "Eliminar {{name}}",
+    "toggle": "Usar {{name}}",
+    "off": "Los horarios están desactivados, así que ninguno se ejecutará.",
+    "turnOn": "Activar"
   },
   "customPresence": {
     "title": "Presencia Rica Personalizada",
@@ -247,10 +285,6 @@
       "title": "Actualizado",
       "description": "Se cargaron {{count}} juegos."
     },
-    "loadedFromCache": {
-      "title": "Cargado desde caché",
-      "description": "Se cargaron {{count}} juegos desde la caché."
-    },
     "error": {
       "title": "Error",
       "fetchFailed": "Error al obtener juegos: {{error}}"
@@ -268,7 +302,8 @@
     },
     "gameStopped": {
       "title": "Juego detenido",
-      "description": "{{name}} ha sido detenido."
+      "description": "{{name}} ha sido detenido.",
+      "withTime": "{{name}} estuvo en marcha {{time}}."
     },
     "failedToStopGame": {
       "title": "Error al detener el juego"
@@ -309,6 +344,16 @@
     "updateCheckFailed": {
       "title": "Error al verificar actualizaciones",
       "description": "No se pudo verificar actualizaciones: {{error}}"
+    },
+    "allStopped": {
+      "title": "Todos los juegos detenidos"
+    },
+    "idleStopped": {
+      "title": "Juegos detenidos mientras no estabas"
+    },
+    "discordClosed": {
+      "title": "Discord no está abierto",
+      "description": "Tu estado aparecerá cuando lo abras."
     }
   },
   "theme": {
@@ -324,5 +369,118 @@
     "title": "Juegos en Ejecución",
     "stopAll": "Detener Todos",
     "noGames": "No hay juegos en ejecución"
+  },
+  "timer": {
+    "left": "Quedan {{time}}",
+    "extend": "Añadir 15 minutos",
+    "keep": "Mantener hasta que lo detenga",
+    "untilStopped": "En marcha hasta que lo detengas"
+  },
+  "filters": {
+    "label": "Filtrar juegos",
+    "all": "Todos",
+    "running": "En ejecución",
+    "favorites": "Favoritos",
+    "custom": "Personalizados",
+    "steam": "Solo Steam"
+  },
+  "sort": {
+    "default": "Orden predeterminado",
+    "name": "Nombre (A–Z)",
+    "mostPlayed": "Más jugados"
+  },
+  "lineups": {
+    "title": "Grupos",
+    "launch": "Iniciar grupo {{name}}",
+    "delete": "Eliminar grupo {{name}}",
+    "saveRunning": "Guardar juegos en ejecución",
+    "saveDesc": "Inícialos juntos la próxima vez: {{games}}.",
+    "namePlaceholder": "Nombre, p. ej. Viernes noche",
+    "save": "Guardar grupo",
+    "saved": "Grupo guardado",
+    "deleted": "Grupo eliminado",
+    "undo": "Deshacer",
+    "launched_one": "{{count}} juego iniciado",
+    "launched_other": "{{count}} juegos iniciados",
+    "alreadyRunning": "Todo este grupo ya está en ejecución",
+    "missing": "Ninguno de estos juegos sigue en la lista"
+  },
+  "palette": {
+    "title": "Paleta de comandos",
+    "placeholder": "Buscar juegos y acciones",
+    "empty": "Sin resultados. Prueba otro nombre.",
+    "footer": "↑↓ para moverte · Intro para elegir · Esc para cerrar",
+    "games": "Juegos",
+    "running": "En ejecución",
+    "recent": "Recientes",
+    "actions": "Acciones",
+    "goTo": "Ir a {{page}}"
+  },
+  "activity": {
+    "description": "Tus sesiones simuladas, guardadas solo en este PC.",
+    "total": "Tiempo total",
+    "streak": "Racha actual",
+    "sessions": "Sesiones",
+    "games": "Juegos distintos",
+    "days_one": "{{count}} día",
+    "days_other": "{{count}} días",
+    "lastDays": "Últimos {{count}} días",
+    "busiest": "Día más activo: {{time}}",
+    "topGames": "Más jugados",
+    "milestones": "Logros ({{done}} de {{total}})",
+    "clear": "Borrar historial",
+    "clearTitle": "¿Borrar todo el historial?",
+    "clearDesc": "Se eliminarán los tiempos, rachas y logros. No se puede deshacer.",
+    "cleared": "Historial borrado",
+    "emptyTitle": "Aún no hay sesiones",
+    "emptyDesc": "Ejecuta un juego y aquí verás tu tiempo, tus rachas y tus logros.",
+    "browse": "Ver juegos"
+  },
+  "milestones": {
+    "first": {
+      "name": "Primera vez",
+      "desc": "Termina una sesión"
+    },
+    "explorer": {
+      "name": "Explorador",
+      "desc": "Ejecuta 10 juegos distintos"
+    },
+    "collector": {
+      "name": "Coleccionista",
+      "desc": "Ejecuta 50 juegos distintos"
+    },
+    "regular": {
+      "name": "Habitual",
+      "desc": "Racha de 3 días"
+    },
+    "devoted": {
+      "name": "Constante",
+      "desc": "Racha de 7 días"
+    },
+    "marathon": {
+      "name": "Maratón",
+      "desc": "Sesión de 4 horas"
+    },
+    "tenHours": {
+      "name": "En calor",
+      "desc": "10 horas en total"
+    },
+    "hundredHours": {
+      "name": "Centurión",
+      "desc": "100 horas en total"
+    }
+  },
+  "steam": {
+    "title": "¿Ejecutar mediante tu biblioteca de Steam?",
+    "body": "{{name}} solo se detecta a través de Steam. Si no está instalado, Disactivity añade una entrada temporal a los archivos de la biblioteca de Steam y la quita al salir.",
+    "restart": "Tras añadir una entrada nueva, reinicia Discord una vez para que la vea.",
+    "confirm": "Permitir y ejecutar",
+    "restartTitle": "Reinicia Discord una vez",
+    "restartDesc": "{{name}} se añadió a tu biblioteca de Steam. Discord lo detectará tras reiniciarse."
+  },
+  "popup": {
+    "title": "En ejecución",
+    "more": "+{{count}} más",
+    "minimize": "Minimizar"
   }
 }

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react"
 import { useTranslation } from "react-i18next"
+import { toast } from "sonner"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import {
@@ -22,6 +23,9 @@ import {
     Flame,
     Sparkles,
     Settings2,
+    Dices,
+    X,
+    ArrowDownUp,
 } from "lucide-react"
 import { GameCard, type Game } from "@/components/game-card"
 import { VirtualGameList } from "@/components/virtual-game-list"
@@ -39,6 +43,20 @@ import {
     PaginationEllipsis,
 } from "@/components/ui/pagination"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import {
+    DropdownMenu,
+    DropdownMenuContent,
+    DropdownMenuRadioGroup,
+    DropdownMenuRadioItem,
+    DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { LineupBar } from "@/components/lineup-bar"
+import type { Lineup } from "@/lib/lineups"
+import {
+    filterGames, getSearchIndex, parseSearchTerms, searchGames, sortGames,
+    type GameFilter, type GameSort,
+} from "@/lib/game-search"
+import { getWindowsExecutables, withExeSuffix } from "@/lib/run-target"
 import type { AppSettings } from "@/lib/settings"
 import type { DiscoveryData, EnrichedDiscoveryGame } from "@/types/discovery"
 import { enrichDiscoveryGames } from "@/lib/game-metadata"
@@ -49,6 +67,9 @@ export interface RecentGame {
     id: string
     playedAt: number
 }
+
+const FILTERS: GameFilter[] = ["all", "running", "favorites", "custom", "steam"]
+const SORTS: GameSort[] = ["default", "name", "mostPlayed"]
 
 interface HomePageProps {
     games: Game[]
@@ -64,7 +85,7 @@ interface HomePageProps {
     gamesById: Map<string, Game>
     discoveryData: DiscoveryData | null
     hasRawgKey: boolean
-    uiNow: number
+    loadFailed: boolean
     onRefresh: () => void
     onStartGame: (game: Game, selectedExecutable?: string) => Promise<void>
     onStopGame: (gameId: string) => Promise<void>
@@ -74,6 +95,14 @@ interface HomePageProps {
     onAddCustomGame: (name: string, executable: string) => Promise<void>
     onDeleteCustomGame: (gameId: string) => Promise<void>
     onNavigateToSettings: () => void
+    /** Total recorded playtime per game, in ms */
+    playtime: Map<string, number>
+    getStopAt: (gameId: string) => number | null
+    onExtend: (gameId: string, minutes: number | null) => void
+    lineups: Lineup[]
+    onLaunchLineup: (lineup: Lineup) => void
+    onSaveLineup: (name: string) => void
+    onDeleteLineup: (id: string) => void
 }
 
 export function HomePage({
@@ -90,7 +119,7 @@ export function HomePage({
     gamesById,
     discoveryData,
     hasRawgKey,
-    uiNow,
+    loadFailed,
     onRefresh,
     onStartGame,
     onStopGame,
@@ -100,6 +129,13 @@ export function HomePage({
     onAddCustomGame,
     onDeleteCustomGame,
     onNavigateToSettings,
+    playtime,
+    getStopAt,
+    onExtend,
+    lineups,
+    onLaunchLineup,
+    onSaveLineup,
+    onDeleteLineup,
 }: HomePageProps) {
     const { t } = useTranslation()
     const [searchQuery, setSearchQuery] = useState("")
@@ -107,7 +143,6 @@ export function HomePage({
         searchQuery,
         250
     )
-    const [currentPage, setCurrentPage] = useState(1)
     const [addDialogOpen, setAddDialogOpen] = useState(false)
     const [newGameName, setNewGameName] = useState("")
     const [newGameExe, setNewGameExe] = useState("")
@@ -117,40 +152,24 @@ export function HomePage({
     const [selectedDiscoveryLinkedGame, setSelectedDiscoveryLinkedGame] = useState<Game | null>(null)
     const searchRef = useRef<HTMLInputElement>(null)
     const importFileRef = useRef<HTMLInputElement>(null)
-    const scrollViewportRef = useRef<HTMLDivElement | null>(null)
+    const listHeadingRef = useRef<HTMLDivElement>(null)
+    // State, not a ref: the lists have to render again once it exists
+    const [viewport, setViewport] = useState<HTMLDivElement | null>(null)
     const customGameIdSet = useMemo(() => new Set(customGameIds), [customGameIds])
 
     const ITEMS_PER_PAGE = settings.itemsPerPage
 
-    const scrollToTop = useCallback(() => {
-        scrollViewportRef.current?.scrollTo({ top: 0, behavior: "smooth" })
-    }, [])
-
-    const searchTerms = useMemo(() => {
-        return debouncedQuery
-            .toLowerCase()
-            .split(",")
-            .map((term) => term.trim())
-            .filter(Boolean)
-    }, [debouncedQuery])
+    const [filter, setFilter] = useState<GameFilter>("all")
+    const [sort, setSort] = useState<GameSort>("default")
+    const isSearching = parseSearchTerms(debouncedQuery).length > 0
+    /** The plain library view, as opposed to search results or a filtered list. */
+    const isBrowsing = !isSearching && filter === "all"
 
     const filteredGames = useMemo(() => {
-        if (searchTerms.length === 0) return games
-        return games.filter((game) => {
-            const gameName = game.name.toLowerCase()
-            const gameId = game.id.toLowerCase()
-            const gameAliases = game.aliases?.map((alias) => alias.toLowerCase()) || []
-            return searchTerms.some((term) => {
-                if (gameName.includes(term)) return true
-                if (gameId.includes(term)) return true
-                return gameAliases.some((alias) => alias.includes(term))
-            })
-        })
-    }, [games, searchTerms])
-
-    useEffect(() => {
-        setCurrentPage(1)
-    }, [games, debouncedQuery])
+        const found = isSearching ? searchGames(getSearchIndex(games), debouncedQuery) : games
+        const kept = filterGames(found, filter, { running: runningGames, favorites, custom: customGameIdSet })
+        return sortGames(kept, sort, playtime)
+    }, [games, debouncedQuery, isSearching, filter, sort, runningGames, favorites, customGameIdSet, playtime])
 
     useEffect(() => {
         const onKeyDown = (e: KeyboardEvent) => {
@@ -165,7 +184,8 @@ export function HomePage({
                 return
             }
 
-            if (e.key === "Escape" && isInInput) {
+            // Only the search box: Escape elsewhere belongs to dialogs
+            if (e.key === "Escape" && active === searchRef.current) {
                 e.preventDefault()
                 setSearchQuery("")
                 ;(active as HTMLInputElement).blur()
@@ -175,23 +195,41 @@ export function HomePage({
         return () => window.removeEventListener("keydown", onKeyDown)
     }, [])
 
-    const handleRefresh = () => {
-        setSearchQuery("")
-        onRefresh()
-    }
-
     const handleAddDialogSubmit = async () => {
         if (!newGameName.trim() || !newGameExe.trim()) return
         setIsAdding(true)
         try {
-            await onAddCustomGame(newGameName.trim(), newGameExe.trim())
+            await onAddCustomGame(newGameName.trim(), withExeSuffix(newGameExe))
             setNewGameName("")
             setNewGameExe("")
             setAddDialogOpen(false)
+        } catch (error) {
+            toast.error(`${error}`) // the dialog stays open so the input can be corrected
         } finally {
             setIsAdding(false)
         }
     }
+
+    const clearSearch = () => {
+        setSearchQuery("")
+        flushSearchDebounce("")
+        setFilter("all")
+        searchRef.current?.focus()
+    }
+
+    const openDetails = useCallback((game: Game) => {
+        setSelectedDiscoveryGame(null)
+        setSelectedDiscoveryLinkedGame(game)
+        setDiscoveryDetailsOpen(true)
+    }, [])
+
+    /** Suggest something from the current list; the dialog lets the user run it or walk away. */
+    const surpriseMe = () => {
+        const pool = filteredGames.filter((g) => !runningGames.has(g.id) && getWindowsExecutables(g).length > 0)
+        const pick = pool[Math.floor(Math.random() * pool.length)]
+        if (pick) openDetails(pick)
+    }
+
 
     const handleOpenDiscoveryDetails = useCallback((game: EnrichedDiscoveryGame, linkedGame?: Game) => {
         setSelectedDiscoveryGame(game)
@@ -200,12 +238,19 @@ export function HomePage({
     }, [])
 
     const { favoriteGames, nonFavoriteGames } = useMemo(() => {
+        // Search results and filters stay in one list so ranking and sorting hold.
+        if (!isBrowsing) return { favoriteGames: [], nonFavoriteGames: filteredGames }
         const favs = filteredGames.filter((game) => favorites.has(game.id))
         const nonFavs = filteredGames.filter((game) => !favorites.has(game.id))
         return { favoriteGames: favs, nonFavoriteGames: nonFavs }
-    }, [filteredGames, favorites])
+    }, [filteredGames, favorites, isBrowsing])
 
     const totalPages = Math.ceil(nonFavoriteGames.length / ITEMS_PER_PAGE)
+
+    // The page number belongs to one search, filter and sort; changing any of them starts over
+    const listKey = `${debouncedQuery}|${filter}|${sort}`
+    const [page, setPage] = useState({ key: listKey, number: 1 })
+    const currentPage = page.key === listKey ? Math.max(1, Math.min(page.number, totalPages)) : 1
 
     const paginatedGames = useMemo(() => {
         const startIndex = (currentPage - 1) * ITEMS_PER_PAGE
@@ -232,14 +277,10 @@ export function HomePage({
         return pages
     }, [currentPage, totalPages])
 
-    const goToPage = useCallback(
-        (page: number) => {
-            const validPage = Math.max(1, Math.min(totalPages, page))
-            setCurrentPage(validPage)
-            scrollToTop()
-        },
-        [totalPages, scrollToTop]
-    )
+    const goToPage = (number: number) => {
+        setPage({ key: listKey, number: Math.max(1, Math.min(totalPages, number)) })
+        listHeadingRef.current?.scrollIntoView({ block: "start" })
+    }
 
     // Recently played — resolved to Game objects
     const recentGames = useMemo(() => {
@@ -290,12 +331,124 @@ export function HomePage({
     const hasDiscovery = enrichedTrending.length > 0 || enrichedNewReleases.length > 0
 
     return (
-        <ScrollArea className="flex-1 mt-20" viewportRef={scrollViewportRef}>
+        <ScrollArea className="flex-1 mt-20" viewportRef={setViewport}>
             <main className="mx-5 pb-5 overflow-hidden">
                 <div className="container mx-auto px-4 py-6 max-w-4xl overflow-hidden">
 
+                    {/* ── Search + Actions ─────────────────────────────────── */}
+                    <div className="flex gap-2 mb-3">
+                        <div className="relative flex-1">
+                            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                            <Input
+                                ref={searchRef}
+                                type="text"
+                                placeholder={t("search.placeholder")}
+                                value={searchQuery}
+                                onChange={(e) => setSearchQuery(e.target.value)}
+                                onKeyDown={(e) => {
+                                    if (e.key === "Enter") flushSearchDebounce(searchQuery)
+                                }}
+                                className="pl-10 pr-9 bg-background"
+                                disabled={isLoading}
+                                aria-label={t("search.placeholder")}
+                            />
+                            {searchQuery && (
+                                <button
+                                    onClick={clearSearch}
+                                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-primary"
+                                    aria-label={t("search.clear")}
+                                >
+                                    <X className="h-4 w-4" />
+                                </button>
+                            )}
+                        </div>
+                        <Tooltip>
+                            <TooltipTrigger asChild>
+                                <Button
+                                    variant="outline"
+                                    size="icon"
+                                    onClick={surpriseMe}
+                                    disabled={isLoading}
+                                    className="bg-background shrink-0"
+                                    aria-label={t("home.surprise")}
+                                >
+                                    <Dices className="h-4 w-4" />
+                                </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="bottom">{t("home.surprise")}</TooltipContent>
+                        </Tooltip>
+                        <Tooltip>
+                            <TooltipTrigger asChild>
+                                <Button
+                                    variant="outline"
+                                    size="icon"
+                                    onClick={() => setAddDialogOpen(true)}
+                                    className="bg-background shrink-0"
+                                    aria-label={t("gameCard.addCustom")}
+                                >
+                                    <Plus className="h-4 w-4" />
+                                </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="bottom">{t("gameCard.addCustom")}</TooltipContent>
+                        </Tooltip>
+                        <Button
+                            variant="outline"
+                            onClick={onRefresh}
+                            disabled={isLoading || isRefreshing}
+                            className="bg-background"
+                            aria-label={t("actions.refresh")}
+                        >
+                            {isRefreshing ? (
+                                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                            ) : (
+                                <RefreshCw className="h-4 w-4 mr-2" />
+                            )}
+                            {t("actions.refresh")}
+                        </Button>
+                    </div>
+
+                    {/* ── Filters + Sort ───────────────────────────────────── */}
+                    <div className="flex flex-wrap items-center gap-1 mb-5" role="group" aria-label={t("filters.label")}>
+                        {FILTERS.map((f) => (
+                            <button
+                                key={f}
+                                onClick={() => setFilter(f)}
+                                aria-pressed={filter === f}
+                                className={`h-7 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-primary ${
+                                    filter === f ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                                }`}
+                            >
+                                {t(`filters.${f}`)}
+                                {f === "running" && runningGames.size > 0 && ` ${runningGames.size}`}
+                            </button>
+                        ))}
+                        <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                                <Button variant="ghost" size="sm" className="ml-auto h-7 text-xs">
+                                    <ArrowDownUp className="h-3.5 w-3.5 mr-1.5" />
+                                    {t(`sort.${sort}`)}
+                                </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                                <DropdownMenuRadioGroup value={sort} onValueChange={(v) => setSort(v as GameSort)}>
+                                    {SORTS.map((o) => (
+                                        <DropdownMenuRadioItem key={o} value={o}>{t(`sort.${o}`)}</DropdownMenuRadioItem>
+                                    ))}
+                                </DropdownMenuRadioGroup>
+                            </DropdownMenuContent>
+                        </DropdownMenu>
+                    </div>
+
+                    <LineupBar
+                        lineups={lineups}
+                        runningNames={[...runningGames].map((id) => gamesById.get(id)?.name).filter((n): n is string => !!n)}
+                        onLaunch={onLaunchLineup}
+                        onSave={onSaveLineup}
+                        onDelete={onDeleteLineup}
+                    />
+
                     {/* ── Discovery: Hero + Sections ──────────────────────── */}
-                    {!isLoading && (
+                    {!isLoading && isBrowsing && (
                         <>
                             {hasDiscovery ? (
                                 <>
@@ -306,6 +459,7 @@ export function HomePage({
                                             discordGame={heroGame.discordGameId ? gamesById.get(heroGame.discordGameId) : undefined}
                                             isRunning={!!heroGame.discordGameId && runningGames.has(heroGame.discordGameId)}
                                             onPlay={onStartGame}
+                                            onStop={onStopGame}
                                             onOpenDetails={handleOpenDiscoveryDetails}
                                         />
                                     )}
@@ -319,6 +473,7 @@ export function HomePage({
                                             gamesById={gamesById}
                                             runningGames={runningGames}
                                             onStartGame={onStartGame}
+                                            onStopGame={onStopGame}
                                             onOpenDetails={handleOpenDiscoveryDetails}
                                         />
                                     )}
@@ -332,6 +487,7 @@ export function HomePage({
                                             gamesById={gamesById}
                                             runningGames={runningGames}
                                             onStartGame={onStartGame}
+                                            onStopGame={onStopGame}
                                             onOpenDetails={handleOpenDiscoveryDetails}
                                         />
                                     )}
@@ -365,7 +521,7 @@ export function HomePage({
                     )}
 
                     {/* ── Recently Played ─────────────────────────────────── */}
-                    {recentGames.length > 0 && !isLoading && (
+                    {recentGames.length > 0 && !isLoading && isBrowsing && (
                         <div className="mb-6">
                             <div className="flex items-center gap-2 mb-3">
                                 <Clock className="h-4 w-4 text-muted-foreground" />
@@ -377,10 +533,16 @@ export function HomePage({
                                 {recentGames.map((game) => (
                                     <button
                                         key={game.id}
-                                        onClick={() => onStartGame(game)}
+                                        onClick={() => {
+                                            if (runningGames.has(game.id)) {
+                                                openDetails(game)
+                                            } else {
+                                                onStartGame(game)
+                                            }
+                                        }}
                                         className="flex flex-col items-center gap-1.5 min-w-[72px] p-2 rounded-lg hover:bg-muted/60 transition-colors group"
                                         title={game.name}
-                                        aria-label={`Play ${game.name}`}
+                                        aria-label={`${t("actions.run")} ${game.name}`}
                                     >
                                         <div className="relative">
                                             <img
@@ -406,54 +568,6 @@ export function HomePage({
                             <Separator className="mt-4" />
                         </div>
                     )}
-
-                    {/* ── Search + Actions ─────────────────────────────────── */}
-                    <div className="flex gap-2 mb-6">
-                        <div className="relative flex-1">
-                            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-                            <Input
-                                ref={searchRef}
-                                type="text"
-                                placeholder={t("search.placeholder")}
-                                value={searchQuery}
-                                onChange={(e) => setSearchQuery(e.target.value)}
-                                onKeyDown={(e) => {
-                                    if (e.key === "Enter") flushSearchDebounce(searchQuery)
-                                }}
-                                className="pl-10 bg-background"
-                                disabled={isLoading}
-                                aria-label={t("search.placeholder")}
-                            />
-                        </div>
-                        <Tooltip>
-                            <TooltipTrigger asChild>
-                                <Button
-                                    variant="outline"
-                                    size="icon"
-                                    onClick={() => setAddDialogOpen(true)}
-                                    className="bg-background shrink-0"
-                                    aria-label={t("gameCard.addCustom")}
-                                >
-                                    <Plus className="h-4 w-4" />
-                                </Button>
-                            </TooltipTrigger>
-                            <TooltipContent side="bottom">{t("gameCard.addCustom")}</TooltipContent>
-                        </Tooltip>
-                        <Button
-                            variant="outline"
-                            onClick={handleRefresh}
-                            disabled={isLoading || isRefreshing}
-                            className="bg-background"
-                            aria-label={t("actions.refresh")}
-                        >
-                            {isRefreshing ? (
-                                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                            ) : (
-                                <RefreshCw className="h-4 w-4 mr-2" />
-                            )}
-                            {t("actions.refresh")}
-                        </Button>
-                    </div>
 
                     {/* Add Custom Game Dialog */}
                     <Dialog open={addDialogOpen} onOpenChange={setAddDialogOpen}>
@@ -562,6 +676,7 @@ export function HomePage({
                                     </div>
                                     <VirtualGameList
                                         games={favoriteGames}
+                                        viewport={viewport}
                                         renderItem={(game) => (
                                             <GameCard
                                                 game={game}
@@ -569,14 +684,15 @@ export function HomePage({
                                                 isLoading={loadingGames.has(game.id)}
                                                 isFavorite={true}
                                                 startTime={gameStartTimes.get(game.id)}
-                                                uiNow={uiNow}
-                                                autoStopEnabled={settings.autoStopEnabled}
-                                                autoStopMinutes={settings.autoStopMinutes}
+                                                stopAt={getStopAt(game.id)}
+                                                playtime={playtime.get(game.id)}
+                                                onExtend={onExtend}
                                                 isCustom={customGameIdSet.has(game.id)}
                                                 onStart={onStartGame}
                                                 onStop={onStopGame}
                                                 onToggleFavorite={onToggleFavorite}
                                                 onDelete={onDeleteCustomGame}
+                                                onOpenDetails={openDetails}
                                             />
                                         )}
                                     />
@@ -585,7 +701,7 @@ export function HomePage({
                             )}
 
                             {/* Import button when no favorites */}
-                            {favoriteGames.length === 0 && (
+                            {isBrowsing && favorites.size === 0 && (
                                 <div className="flex justify-end mb-2">
                                     <Tooltip>
                                         <TooltipTrigger asChild>
@@ -619,10 +735,10 @@ export function HomePage({
 
                             {/* ── All Games ──────────────────────────────────── */}
                             {filteredGames.length > 0 && (
-                                <div className="flex items-center gap-2 mb-3">
+                                <div ref={listHeadingRef} className="flex items-center gap-2 mb-3 scroll-mt-4">
                                     <Gamepad2 className="h-4 w-4 text-muted-foreground" />
                                     <h2 className="text-sm font-semibold text-foreground">
-                                        {t("home.allGames")}
+                                        {isSearching ? t("home.results") : filter === "all" ? t("home.allGames") : t(`filters.${filter}`)}
                                     </h2>
                                     <span className="text-xs text-muted-foreground">
                                         ({filteredGames.length})
@@ -633,7 +749,7 @@ export function HomePage({
                             {paginatedGames.length > 0 ? (
                                 <VirtualGameList
                                     games={paginatedGames}
-                                    className="max-h-[min(60vh,36rem)] min-h-0 overflow-y-auto pr-1 -mr-1"
+                                    viewport={viewport}
                                     renderItem={(game) => (
                                         <GameCard
                                             game={game}
@@ -641,21 +757,32 @@ export function HomePage({
                                             isLoading={loadingGames.has(game.id)}
                                             isFavorite={favorites.has(game.id)}
                                             startTime={gameStartTimes.get(game.id)}
-                                            uiNow={uiNow}
-                                            autoStopEnabled={settings.autoStopEnabled}
-                                            autoStopMinutes={settings.autoStopMinutes}
+                                            stopAt={getStopAt(game.id)}
+                                            playtime={playtime.get(game.id)}
+                                            onExtend={onExtend}
                                             isCustom={customGameIdSet.has(game.id)}
                                             onStart={onStartGame}
                                             onStop={onStopGame}
                                             onToggleFavorite={onToggleFavorite}
                                             onDelete={onDeleteCustomGame}
+                                            onOpenDetails={openDetails}
                                         />
                                     )}
                                 />
                             ) : filteredGames.length === 0 ? (
                                 <div className="text-center py-12 text-muted-foreground">
                                     <Gamepad2 className="h-12 w-12 mx-auto mb-4 opacity-50" />
-                                    <p>{t("emptyState.noGamesFound")}</p>
+                                    <p>{t(loadFailed && !games.length ? "emptyState.loadFailed" : isSearching ? "emptyState.noGamesFound" : `emptyState.${filter}`)}</p>
+                                    {loadFailed && !games.length && (
+                                        <Button size="sm" className="mt-4" onClick={onRefresh} disabled={isRefreshing}>
+                                            {t("actions.retry")}
+                                        </Button>
+                                    )}
+                                    {!isBrowsing && (
+                                        <Button variant="outline" size="sm" className="mt-4" onClick={clearSearch}>
+                                            {t("emptyState.showAll")}
+                                        </Button>
+                                    )}
                                 </div>
                             ) : null}
 
@@ -788,6 +915,9 @@ export function HomePage({
                     discoveryGame={selectedDiscoveryGame}
                     open={discoveryDetailsOpen}
                     onOpenChange={setDiscoveryDetailsOpen}
+                    isRunning={!!selectedDiscoveryLinkedGame && runningGames.has(selectedDiscoveryLinkedGame.id)}
+                    onStart={onStartGame}
+                    onStop={onStopGame}
                 />
             </main>
         </ScrollArea>

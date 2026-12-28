@@ -1,17 +1,25 @@
 import React, { useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { invoke } from "@tauri-apps/api/core"
+import { listen } from "@tauri-apps/api/event"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { NumberInput } from "@/components/number-input"
+import { formatRelativeTime, formatTimeOfDay, parseTimeOfDay } from "@/lib/format-time"
 import { Separator } from "@/components/ui/separator"
 import { toast } from "sonner"
 import { RefreshCw, Loader2, Database, Monitor, Shield, Eye, EyeOff, Activity, ChevronDown, ChevronRight, Clock, Music2, Code2, Plus, Trash2, Pencil } from "lucide-react"
 import type { AppSettings } from "@/lib/settings"
+import type { ThemeMode } from "@/lib/theme"
+import { setLanguage } from "@/i18n"
 import type { ApiKeys } from "@/types/discovery"
 import type { PresenceProfile, ScheduleEntry } from "@/types/schedules"
 
 const DISACTIVITY_CLIENT_ID = "1498099063659298948"
+
+const SELECT_CLASS =
+    "h-8 rounded-md border border-input bg-background px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-primary"
 
 interface SettingsPageProps {
     settings: AppSettings
@@ -19,20 +27,26 @@ interface SettingsPageProps {
     onRefreshCache: () => void
     isRefreshing: boolean
     onDiscoveryRefresh: () => void
+    themeMode: ThemeMode
+    onThemeChange: (mode: ThemeMode) => void
 }
 
 function ToggleSwitch({
     checked,
     onChange,
     id,
+    label,
 }: {
     checked: boolean
     onChange: (val: boolean) => void
     id: string
+    /** Needed when no visible label points at `id` */
+    label?: string
 }) {
     return (
         <button
             id={id}
+            aria-label={label}
             role="switch"
             aria-checked={checked}
             onClick={() => onChange(!checked)}
@@ -96,8 +110,10 @@ export function SettingsPage({
     onRefreshCache,
     isRefreshing,
     onDiscoveryRefresh,
+    themeMode,
+    onThemeChange,
 }: SettingsPageProps) {
-    const { t } = useTranslation()
+    const { t, i18n } = useTranslation()
     const [cacheTimestamp, setCacheTimestamp] = useState<string | null>(null)
 
     // Custom presence state
@@ -136,6 +152,9 @@ export function SettingsPage({
         invoke<boolean>("get_custom_presence_active")
             .then(setCpActive)
             .catch(() => setCpActive(false))
+        // The phone remote can change it too
+        const unlisten = listen<boolean>("presence-changed", (e) => setCpActive(e.payload))
+        return () => { unlisten.then((fn) => fn()).catch(console.error) }
     }, [])
 
     useEffect(() => {
@@ -155,10 +174,6 @@ export function SettingsPage({
     const update = (partial: Partial<AppSettings>) => {
         const next = { ...settings, ...partial }
         onSaveSettings(next)
-
-        if ("minimizeToTray" in partial) {
-            invoke("set_minimize_to_tray", { enabled: partial.minimizeToTray }).catch(console.error)
-        }
     }
 
     const handleSaveApiKeys = async () => {
@@ -180,18 +195,27 @@ export function SettingsPage({
         }
     }
 
-    const formatCacheAge = (ts: string): string => {
+    const saveSchedule = async (s: ScheduleEntry) => {
+        await invoke("update_schedule", {
+            id: s.id, profileId: s.profile_id, enabled: s.enabled, label: s.label,
+            startHour: s.start_hour, startMinute: s.start_minute, endHour: s.end_hour, endMinute: s.end_minute, days: s.days,
+        })
+        setSchedules((prev) => prev.map((x) => x.id === s.id ? s : x))
+    }
+
+    const removeProfile = async (id: string) => {
         try {
-            const date = new Date(ts)
-            const diff = Date.now() - date.getTime()
-            const hours = Math.floor(diff / 3_600_000)
-            const minutes = Math.floor((diff % 3_600_000) / 60_000)
-            if (hours > 0) return `${hours}h ${minutes}m ago`
-            if (minutes > 0) return `${minutes}m ago`
-            return "just now"
-        } catch {
-            return ts
-        }
+            await invoke("remove_profile", { id })
+            setProfiles((prev) => prev.filter((p) => p.id !== id))
+            setSchedules((prev) => prev.filter((s) => s.profile_id !== id))
+        } catch (err) { toast.error(`${err}`) }
+    }
+
+    const removeSchedule = async (id: string) => {
+        try {
+            await invoke("remove_schedule", { id })
+            setSchedules((prev) => prev.filter((s) => s.id !== id))
+        } catch (err) { toast.error(`${err}`) }
     }
 
     return (
@@ -240,18 +264,12 @@ export function SettingsPage({
                                     htmlFor="auto-stop-minutes"
                                 >
                                     <div className="flex items-center gap-2">
-                                        <Input
+                                        <NumberInput
                                             id="auto-stop-minutes"
-                                            type="number"
                                             min={1}
                                             max={480}
                                             value={settings.autoStopMinutes}
-                                            onChange={(e) => {
-                                                const val = parseInt(e.target.value)
-                                                if (!isNaN(val) && val >= 1 && val <= 480) {
-                                                    update({ autoStopMinutes: val })
-                                                }
-                                            }}
+                                            onCommit={(val) => update({ autoStopMinutes: val })}
                                             className="w-20 h-8 text-center"
                                         />
                                         <span className="text-sm text-muted-foreground">{t("settings.minutes")}</span>
@@ -280,18 +298,12 @@ export function SettingsPage({
                                     htmlFor="idle-stop-minutes"
                                 >
                                     <div className="flex items-center gap-2">
-                                        <Input
+                                        <NumberInput
                                             id="idle-stop-minutes"
-                                            type="number"
                                             min={5}
                                             max={480}
                                             value={settings.idleStopMinutes}
-                                            onChange={(e) => {
-                                                const val = parseInt(e.target.value)
-                                                if (!isNaN(val) && val >= 5 && val <= 480) {
-                                                    update({ idleStopMinutes: val })
-                                                }
-                                            }}
+                                            onCommit={(val) => update({ idleStopMinutes: val })}
                                             className="w-20 h-8 text-center"
                                         />
                                         <span className="text-sm text-muted-foreground">{t("settings.minutes")}</span>
@@ -323,22 +335,41 @@ export function SettingsPage({
                     <div className="rounded-lg border border-border bg-card divide-y divide-border/60">
                         <div className="px-4">
                             <SettingRow
+                                label={t("settings.theme")}
+                                htmlFor="theme-mode"
+                            >
+                                <select id="theme-mode" className={SELECT_CLASS} value={themeMode} onChange={(e) => onThemeChange(e.target.value as ThemeMode)}>
+                                    <option value="system">{t("settings.themeSystem")}</option>
+                                    <option value="light">{t("settings.themeLight")}</option>
+                                    <option value="dark">{t("settings.themeDark")}</option>
+                                </select>
+                            </SettingRow>
+                        </div>
+                        <div className="px-4">
+                            <SettingRow label={t("settings.language")} htmlFor="language">
+                                <select id="language" className={SELECT_CLASS} value={i18n.language.startsWith("es") ? "es-ES" : "en-US"} onChange={(e) => setLanguage(e.target.value).catch(console.error)}>
+                                    <option value="en-US">English</option>
+                                    <option value="es-ES">Español</option>
+                                </select>
+                            </SettingRow>
+                        </div>
+                        <div className="px-4">
+                            <SettingRow label={t("settings.miniPopup")} description={t("settings.miniPopupDesc")} htmlFor="mini-popup">
+                                <ToggleSwitch id="mini-popup" checked={settings.miniPopup} onChange={(val) => update({ miniPopup: val })} />
+                            </SettingRow>
+                        </div>
+                        <div className="px-4">
+                            <SettingRow
                                 label={t("settings.itemsPerPage")}
                                 description={t("settings.itemsPerPageDesc")}
                                 htmlFor="items-per-page"
                             >
-                                <Input
+                                <NumberInput
                                     id="items-per-page"
-                                    type="number"
                                     min={10}
                                     max={200}
                                     value={settings.itemsPerPage}
-                                    onChange={(e) => {
-                                        const val = parseInt(e.target.value)
-                                        if (!isNaN(val) && val >= 10 && val <= 200) {
-                                            update({ itemsPerPage: val })
-                                        }
-                                    }}
+                                    onCommit={(val) => update({ itemsPerPage: val })}
                                     className="w-20 h-8 text-center"
                                 />
                             </SettingRow>
@@ -384,7 +415,7 @@ export function SettingsPage({
                                     type="button"
                                     onClick={() => setShowRawgKey((v) => !v)}
                                     className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                                    aria-label={showRawgKey ? "Hide" : "Show"}
+                                    aria-label={t(showRawgKey ? "apiKeys.hide" : "apiKeys.show")}
                                 >
                                     {showRawgKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                                 </button>
@@ -420,7 +451,7 @@ export function SettingsPage({
                                     type="button"
                                     onClick={() => setShowIgdbSecret((v) => !v)}
                                     className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                                    aria-label={showIgdbSecret ? "Hide" : "Show"}
+                                    aria-label={t(showIgdbSecret ? "apiKeys.hide" : "apiKeys.show")}
                                 >
                                     {showIgdbSecret ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                                 </button>
@@ -551,10 +582,16 @@ export function SettingsPage({
                 <section>
                     <SectionHeader icon={Clock} title={t("schedules.title")} />
                     <div className="rounded-lg border border-border bg-card divide-y divide-border/60">
+                        {schedules.length > 0 && !settings.scheduleEnabled && (
+                            <div className="flex items-center justify-between gap-4 px-4 py-3">
+                                <p className="text-xs text-foreground">{t("schedules.off")}</p>
+                                <Button size="sm" className="shrink-0" onClick={() => update({ scheduleEnabled: true })}>{t("schedules.turnOn")}</Button>
+                            </div>
+                        )}
                         {/* Profile list */}
                         <div className="px-4 py-3">
                             <div className="flex items-center justify-between mb-2">
-                                <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">{t("schedules.addProfile")}</p>
+                                <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">{t("schedules.profiles")}</p>
                             </div>
                             {profiles.length === 0 && (
                                 <p className="text-xs text-muted-foreground">{t("schedules.noProfiles")}</p>
@@ -567,13 +604,10 @@ export function SettingsPage({
                                             <p className="text-xs text-muted-foreground truncate font-mono">{p.client_id}</p>
                                         </div>
                                         <div className="flex gap-1 ml-2 shrink-0">
-                                            <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => setEditingProfile(p)}>
+                                            <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setEditingProfile(p)} aria-label={t("schedules.editItem", { name: p.name })}>
                                                 <Pencil className="h-3 w-3" />
                                             </Button>
-                                            <Button variant="ghost" size="icon" className="h-6 w-6 text-destructive hover:text-destructive" onClick={async () => {
-                                                await invoke("remove_profile", { id: p.id }).catch(console.error)
-                                                setProfiles((prev) => prev.filter((x) => x.id !== p.id))
-                                            }}>
+                                            <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive hover:text-destructive" onClick={() => removeProfile(p.id)} aria-label={t("schedules.deleteItem", { name: p.name })}>
                                                 <Trash2 className="h-3 w-3" />
                                             </Button>
                                         </div>
@@ -615,27 +649,28 @@ export function SettingsPage({
 
                         {/* Schedule list */}
                         <div className="px-4 py-3">
-                            <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">{t("schedules.addSchedule")}</p>
+                            <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">{t("schedules.schedules")}</p>
                             {schedules.length === 0 && <p className="text-xs text-muted-foreground">{t("schedules.noSchedules")}</p>}
                             <div className="space-y-1.5">
                                 {schedules.map((s) => {
                                     const prof = profiles.find((p) => p.id === s.profile_id)
-                                    const pad = (n: number) => String(n).padStart(2, "0")
                                     return (
                                         <div key={s.id} className="flex items-center justify-between rounded-md border border-border/50 bg-muted/30 px-3 py-2 gap-2">
                                             <div className="min-w-0 flex-1">
                                                 <div className="flex items-center gap-1.5">
-                                                    <span className={`h-1.5 w-1.5 rounded-full ${s.enabled ? "bg-green-500" : "bg-muted-foreground/40"}`} />
                                                     <p className="text-xs font-medium truncate">{s.label}</p>
                                                 </div>
-                                                <p className="text-xs text-muted-foreground">{pad(s.start_hour)}:{pad(s.start_minute)} – {pad(s.end_hour)}:{pad(s.end_minute)} · {prof?.name ?? "?"}</p>
+                                                <p className="text-xs text-muted-foreground">{formatTimeOfDay(s.start_hour, s.start_minute)} – {formatTimeOfDay(s.end_hour, s.end_minute)} · {prof?.name ?? "?"}</p>
                                             </div>
-                                            <div className="flex gap-1 shrink-0">
-                                                <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => setEditingSchedule(s)}><Pencil className="h-3 w-3" /></Button>
-                                                <Button variant="ghost" size="icon" className="h-6 w-6 text-destructive hover:text-destructive" onClick={async () => {
-                                                    await invoke("remove_schedule", { id: s.id }).catch(console.error)
-                                                    setSchedules((prev) => prev.filter((x) => x.id !== s.id))
-                                                }}><Trash2 className="h-3 w-3" /></Button>
+                                            <div className="flex items-center gap-1 shrink-0">
+                                                <ToggleSwitch
+                                                    id={`schedule-${s.id}`}
+                                                    label={t("schedules.toggle", { name: s.label })}
+                                                    checked={s.enabled}
+                                                    onChange={(enabled) => saveSchedule({ ...s, enabled }).catch((err) => toast.error(`${err}`))}
+                                                />
+                                                <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setEditingSchedule(s)} aria-label={t("schedules.editItem", { name: s.label })}><Pencil className="h-3 w-3" /></Button>
+                                                <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive hover:text-destructive" onClick={() => removeSchedule(s.id)} aria-label={t("schedules.deleteItem", { name: s.label })}><Trash2 className="h-3 w-3" /></Button>
                                             </div>
                                         </div>
                                     )
@@ -653,23 +688,27 @@ export function SettingsPage({
                             <div className="px-4 py-3 space-y-2 bg-muted/20">
                                 <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">{t("schedules.scheduleLabel")}</p>
                                 <Input placeholder={t("schedules.scheduleLabelPlaceholder")} value={editingSchedule.label ?? ""} onChange={(e) => setEditingSchedule((s) => ({ ...s!, label: e.target.value }))} className="text-xs" />
-                                <div className="flex gap-2 items-center">
-                                    <span className="text-xs text-muted-foreground w-10">{t("schedules.from")}</span>
-                                    <Input type="number" min={0} max={23} value={editingSchedule.start_hour ?? 9} onChange={(e) => setEditingSchedule((s) => ({ ...s!, start_hour: +e.target.value }))} className="w-16 h-7 text-xs text-center" />
-                                    <span className="text-xs">:</span>
-                                    <Input type="number" min={0} max={59} value={editingSchedule.start_minute ?? 0} onChange={(e) => setEditingSchedule((s) => ({ ...s!, start_minute: +e.target.value }))} className="w-16 h-7 text-xs text-center" />
-                                </div>
-                                <div className="flex gap-2 items-center">
-                                    <span className="text-xs text-muted-foreground w-10">{t("schedules.to")}</span>
-                                    <Input type="number" min={0} max={23} value={editingSchedule.end_hour ?? 17} onChange={(e) => setEditingSchedule((s) => ({ ...s!, end_hour: +e.target.value }))} className="w-16 h-7 text-xs text-center" />
-                                    <span className="text-xs">:</span>
-                                    <Input type="number" min={0} max={59} value={editingSchedule.end_minute ?? 0} onChange={(e) => setEditingSchedule((s) => ({ ...s!, end_minute: +e.target.value }))} className="w-16 h-7 text-xs text-center" />
+                                <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                                    <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                                        {t("schedules.from")}
+                                        <Input type="time" value={formatTimeOfDay(editingSchedule.start_hour ?? 9, editingSchedule.start_minute ?? 0)} onChange={(e) => {
+                                            const time = parseTimeOfDay(e.target.value)
+                                            if (time) setEditingSchedule((s) => ({ ...s!, start_hour: time.hour, start_minute: time.minute }))
+                                        }} className="w-32 h-8 text-xs text-foreground" />
+                                    </label>
+                                    <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                                        {t("schedules.to")}
+                                        <Input type="time" value={formatTimeOfDay(editingSchedule.end_hour ?? 17, editingSchedule.end_minute ?? 0)} onChange={(e) => {
+                                            const time = parseTimeOfDay(e.target.value)
+                                            if (time) setEditingSchedule((s) => ({ ...s!, end_hour: time.hour, end_minute: time.minute }))
+                                        }} className="w-32 h-8 text-xs text-foreground" />
+                                    </label>
                                 </div>
                                 <div className="flex gap-1 flex-wrap">
                                     {(["sun","mon","tue","wed","thu","fri","sat"] as const).map((d, i) => {
                                         const active = (editingSchedule.days ?? []).includes(i)
                                         return (
-                                            <button key={d} type="button" onClick={() => setEditingSchedule((s) => {
+                                            <button key={d} type="button" aria-pressed={active} onClick={() => setEditingSchedule((s) => {
                                                 const days = s?.days ?? []
                                                 return { ...s!, days: active ? days.filter((x) => x !== i) : [...days, i] }
                                             })} className={`text-xs px-2 py-1 rounded border transition-colors ${active ? "bg-primary text-primary-foreground border-primary" : "border-border text-muted-foreground hover:border-foreground"}`}>
@@ -679,7 +718,7 @@ export function SettingsPage({
                                     })}
                                     {(editingSchedule.days ?? []).length === 0 && <span className="text-xs text-muted-foreground self-center ml-1">{t("schedules.allDays")}</span>}
                                 </div>
-                                <select value={editingSchedule.profile_id ?? ""} onChange={(e) => setEditingSchedule((s) => ({ ...s!, profile_id: e.target.value }))} className="w-full text-xs rounded-md border border-input bg-background px-3 py-1.5 h-8">
+                                <select aria-label={t("schedules.selectProfile")} value={editingSchedule.profile_id ?? ""} onChange={(e) => setEditingSchedule((s) => ({ ...s!, profile_id: e.target.value }))} className="w-full text-xs rounded-md border border-input bg-background px-3 py-1.5 h-8">
                                     <option value="">{t("schedules.selectProfile")}</option>
                                     {profiles.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                                 </select>
@@ -689,8 +728,7 @@ export function SettingsPage({
                                         try {
                                             const s = editingSchedule as ScheduleEntry
                                             if (s.id) {
-                                                await invoke("update_schedule", { id: s.id, enabled: s.enabled, label: s.label, startHour: s.start_hour, startMinute: s.start_minute, endHour: s.end_hour, endMinute: s.end_minute, days: s.days })
-                                                setSchedules((prev) => prev.map((x) => x.id === s.id ? s : x))
+                                                await saveSchedule(s)
                                             } else {
                                                 const ns = await invoke<ScheduleEntry>("add_schedule", { profileId: s.profile_id, label: s.label, startHour: s.start_hour, startMinute: s.start_minute, endHour: s.end_hour, endMinute: s.end_minute, days: s.days })
                                                 setSchedules((prev) => [...prev, ns])
@@ -713,7 +751,7 @@ export function SettingsPage({
                                 label={t("settings.cacheAge")}
                                 description={
                                     cacheTimestamp
-                                        ? formatCacheAge(cacheTimestamp)
+                                        ? formatRelativeTime(Date.parse(cacheTimestamp), i18n.language)
                                         : t("settings.noCacheData")
                                 }
                             >

@@ -2,7 +2,6 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write as IoWrite};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -18,7 +17,11 @@ const DISCORD_NON_GAMES_API_URL: &str = "https://discord.com/api/v9/applications
 
 const REMOTE_DEFAULT_PORT: u16 = 7523;
 
-const CACHE_FILE_NAME: &str = "disactivity_games_cache.json";
+// v3 stores only what the UI needs (see `Game`).
+const CACHE_FILE_NAME: &str = "disactivity_games_cache_v3.json";
+const OLD_CACHE_FILE_NAMES: [&str; 2] = ["disactivity_games_cache.json", "disactivity_games_cache_v2.json"];
+/// Used when the user has not configured an application of their own.
+const DEFAULT_CLIENT_ID: &str = "1498099063659298948";
 const CUSTOM_GAMES_FILE_NAME: &str = "disactivity_custom_games.json";
 const API_KEYS_FILE_NAME: &str = "disactivity_api_keys.json";
 const METADATA_CACHE_FILE_NAME: &str = "disactivity_metadata_cache.json";
@@ -33,7 +36,10 @@ const DISCOVERY_CACHE_EXPIRY_HOURS: i64 = 24;
 const METADATA_CACHE_MAX_ENTRIES: usize = 500;
 const KEYRING_SERVICE: &str = "disactivity";
 
+mod discord;
 mod favorites;
+mod history;
+mod steam;
 
 #[cfg(target_os = "windows")]
 const SLAVE_EXE: &[u8] = include_bytes!("../slave/target/release/slave.exe");
@@ -43,12 +49,31 @@ const SLAVE_EXE: &[u8] = include_bytes!("../slave/target/release/slave");
 
 // ─── Core types ───────────────────────────────────────────────────────────────
 
+/// Helper files on disk; removed on drop once the process is dead.
+#[allow(dead_code)]
+enum RunFiles {
+    Temp(tempfile::TempDir),
+    Steam(steam::SteamRun),
+}
+
 struct RunningGame {
     process: Child,
-    /// Random temp dir; auto-deleted on drop when process is already dead.
     #[allow(dead_code)]
-    temp_dir: tempfile::TempDir,
+    files: RunFiles,
     ipc_shutdown: Option<std::sync::mpsc::Sender<()>>,
+    name: String,
+    icon_hash: Option<String>,
+    started_at: i64,
+}
+
+/// A running simulation as seen by the UI.
+#[derive(Debug, Serialize, Clone)]
+pub struct RunningSession {
+    pub game_id: String,
+    pub name: String,
+    pub icon_hash: Option<String>,
+    /// Unix milliseconds
+    pub started_at: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -70,8 +95,9 @@ struct AppState {
     remote_server_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     remote_event_tx: Mutex<Option<broadcast::Sender<String>>>,
     remote_port: Mutex<u16>,
-    /// `true` when the remote server was started with a non-empty PIN
-    remote_pin_protected: Mutex<bool>,
+    applied_settings: Mutex<Option<StartupUiSettings>>,
+    catalogue_refreshing: std::sync::atomic::AtomicBool,
+    remote_pin: Mutex<Option<String>>,
 }
 
 fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -83,7 +109,7 @@ fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Executable {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
 }
 
@@ -91,23 +117,56 @@ pub struct Executable {
 pub struct Game {
     pub id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_hash: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executables: Option<Vec<Executable>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_app_id: Option<u32>,
+    /// Only read from Discord's API; reduced to `steam_app_id` for our own use.
+    #[serde(default, skip_serializing)]
+    third_party_skus: Vec<GameSku>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct GameSku {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub sku: Option<String>,
+    pub distributor: String,
+}
+
+impl Game {
+    fn has_windows_executable(&self) -> bool {
+        self.executables.as_deref().and_then(select_best_executable).is_some()
+    }
+
+    /// Keep games we can run, with 20k+ entries stripped to what is used.
+    fn into_catalogue_entry(mut self) -> Option<Self> {
+        self.steam_app_id = std::mem::take(&mut self.third_party_skus).iter()
+            .filter(|s| s.distributor == "steam")
+            .find_map(|s| s.id.as_ref().or(s.sku.as_ref())?.parse().ok().filter(|id| *id > 0));
+        self.executables = self.executables.filter(|e| !e.is_empty());
+        self.icon_hash = self.icon_hash.filter(|h| !h.is_empty());
+        (self.executables.is_some() || self.steam_app_id.is_some()).then_some(self)
+    }
+}
+
+/// Parse entry by entry so one malformed record cannot hide the whole catalogue.
+fn parse_games(values: Vec<serde_json::Value>) -> Vec<Game> {
+    values.into_iter()
+        .filter_map(|v| serde_json::from_value::<Game>(v).ok())
+        .filter_map(Game::into_catalogue_entry)
+        .collect()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheData {
     timestamp: DateTime<Utc>,
     games: Vec<Game>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct FetchGamesResponse {
-    pub games: Vec<Game>,
-    pub from_cache: bool,
 }
 
 // ─── Keyring helpers ──────────────────────────────────────────────────────────
@@ -119,10 +178,10 @@ fn keyring_get(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn keyring_set(key: &str, value: &str) {
-    if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, key) {
-        let _ = e.set_password(value);
-    }
+/// `true` once the value can be read back, i.e. the keyring really works here.
+fn keyring_set(key: &str, value: &str) -> bool {
+    keyring::Entry::new(KEYRING_SERVICE, key).is_ok_and(|e| e.set_password(value).is_ok())
+        && keyring_get(key).as_deref() == Some(value)
 }
 
 fn keyring_delete(key: &str) {
@@ -147,30 +206,31 @@ fn get_api_keys_path() -> Option<PathBuf> {
 }
 
 fn read_api_keys() -> ApiKeys {
-    // Try the system keyring first (more secure)
-    let from_keyring = ApiKeys {
+    let mut keys = ApiKeys {
         igdb_client_id: keyring_get("igdb_client_id"),
         igdb_client_secret: keyring_get("igdb_client_secret"),
         rawg_api_key: keyring_get("rawg_api_key"),
         media_client_id: keyring_get("media_client_id"),
         ide_client_id: keyring_get("ide_client_id"),
     };
-    if from_keyring.igdb_client_id.is_some()
-        || from_keyring.igdb_client_secret.is_some()
-        || from_keyring.rawg_api_key.is_some()
-        || from_keyring.media_client_id.is_some()
-        || from_keyring.ide_client_id.is_some()
-    {
-        return from_keyring;
+    // A file exists if the keyring does not work here, or was left by an older version
+    // that always kept a plain-text copy. Saving again removes it where possible.
+    let from_file = get_api_keys_path()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|c| serde_json::from_str::<ApiKeys>(&c).ok());
+    if let Some(file) = from_file {
+        keys.igdb_client_id = keys.igdb_client_id.or(file.igdb_client_id);
+        keys.igdb_client_secret = keys.igdb_client_secret.or(file.igdb_client_secret);
+        keys.rawg_api_key = keys.rawg_api_key.or(file.rawg_api_key);
+        keys.media_client_id = keys.media_client_id.or(file.media_client_id);
+        keys.ide_client_id = keys.ide_client_id.or(file.ide_client_id);
+        let _ = write_api_keys(&keys);
     }
-    // Fall back to config file (backward compat for existing installations)
-    let Some(path) = get_api_keys_path() else { return ApiKeys::default() };
-    let Ok(content) = fs::read_to_string(&path) else { return ApiKeys::default() };
-    serde_json::from_str(&content).unwrap_or_default()
+    keys
 }
 
 fn write_api_keys(keys: &ApiKeys) -> Result<(), String> {
-    // Write to keyring (best-effort; silent on failure)
+    let mut in_keyring = true;
     for (name, val) in [
         ("igdb_client_id", &keys.igdb_client_id),
         ("igdb_client_secret", &keys.igdb_client_secret),
@@ -179,12 +239,18 @@ fn write_api_keys(keys: &ApiKeys) -> Result<(), String> {
         ("ide_client_id", &keys.ide_client_id),
     ] {
         match val.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(v) => keyring_set(name, v.trim()),
+            Some(v) => in_keyring &= keyring_set(name, v.trim()),
             None => keyring_delete(name),
         }
     }
-    // Also write the config file as a fallback / backup
     let path = get_api_keys_path().ok_or("Could not determine config directory")?;
+    if in_keyring {
+        // Secrets stay out of plain files; the file is only for systems without a keyring.
+        return match fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -205,8 +271,22 @@ fn set_api_keys(
     rawg_api_key: Option<String>,
     media_client_id: Option<String>,
     ide_client_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<(), String> {
-    write_api_keys(&ApiKeys { igdb_client_id, igdb_client_secret, rawg_api_key, media_client_id, ide_client_id })
+    let before = read_api_keys();
+    write_api_keys(&ApiKeys {
+        igdb_client_id, igdb_client_secret, rawg_api_key,
+        media_client_id: media_client_id.clone(), ide_client_id: ide_client_id.clone(),
+    })?;
+    // Running watchers hold on to the id they were started with
+    if before.media_client_id != media_client_id && lock_or_recover(&state.media_watcher_shutdown).is_some() {
+        set_media_watcher_impl(state.inner(), app.clone(), true)?;
+    }
+    if before.ide_client_id != ide_client_id && lock_or_recover(&state.ide_watcher_shutdown).is_some() {
+        set_ide_watcher_impl(state.inner(), app, true)?;
+    }
+    Ok(())
 }
 
 // ─── IGDB / Twitch token ──────────────────────────────────────────────────────
@@ -584,6 +664,10 @@ async fn fetch_discovery(force_refresh: bool) -> Result<DiscoveryData, String> {
         );
         DiscoveryData { trending: tr.unwrap_or_default(), new_releases: nr.unwrap_or_default() }
     };
+    if data.trending.is_empty() && data.new_releases.is_empty() {
+        // Offline or rate limited: don't remember "nothing" for a day
+        return Ok(read_discovery_cache().unwrap_or(data));
+    }
     save_discovery_cache(&data);
     Ok(data)
 }
@@ -603,12 +687,22 @@ fn write_cache(games: &[Game]) -> Result<(), String> {
     let path = get_cache_path().ok_or("Could not determine cache directory")?;
     let content = serde_json::to_string(&CacheData { timestamp: Utc::now(), games: games.to_vec() })
         .map_err(|e| e.to_string())?;
-    fs::write(&path, content).map_err(|e| e.to_string())?;
+    // Swap in the finished file: a crash mid-write must not lose the catalogue
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, content).and_then(|_| fs::rename(&tmp, &path)).map_err(|e| e.to_string())?;
+    for old in OLD_CACHE_FILE_NAMES {
+        let _ = fs::remove_file(path.with_file_name(old));
+    }
     Ok(())
 }
 
-fn is_cache_valid(cache: &CacheData) -> bool {
-    Utc::now().signed_duration_since(cache.timestamp).num_days() < CACHE_EXPIRY_DAYS
+/// The cache file with its games left as raw JSON. The webview parses them anyway,
+/// so going through Rust types would only double the work.
+#[derive(Deserialize)]
+struct RawCache<'a> {
+    timestamp: DateTime<Utc>,
+    #[serde(borrow)]
+    games: &'a serde_json::value::RawValue,
 }
 
 // ─── Custom games ─────────────────────────────────────────────────────────────
@@ -638,6 +732,8 @@ fn custom_game_to_game(cg: &CustomGame) -> Game {
         id: cg.id.clone(), name: cg.name.clone(), icon_hash: None,
         executables: Some(vec![Executable { name: cg.executable.clone(), os: Some("win32".into()) }]),
         aliases: vec![],
+        steam_app_id: None,
+        third_party_skus: vec![],
     }
 }
 
@@ -654,6 +750,9 @@ fn validate_executable_name(exe: &str) -> Result<(), String> {
     if t.len() >= 2 && t.chars().nth(1) == Some(':') {
         return Err("Executable must be a relative path, not an absolute one".into());
     }
+    if t.contains([':', '*', '?', '"', '<', '>', '|']) || t.chars().any(char::is_control) {
+        return Err("Executable name contains characters Windows does not allow".into());
+    }
     Ok(())
 }
 
@@ -663,11 +762,15 @@ fn get_custom_games() -> Vec<Game> {
 }
 
 #[tauri::command]
-fn add_custom_game(name: String, executable: String) -> Result<Game, String> {
+fn add_custom_game(name: String, executable: String, game_id: Option<String>) -> Result<Game, String> {
     if name.trim().is_empty() { return Err("Game name cannot be empty".into()); }
     validate_executable_name(&executable)?;
     let mut games = read_custom_games();
-    let cg = CustomGame { id: generate_custom_id(), name: name.trim().into(), executable: executable.trim().into() };
+    // Undoing a delete passes the old id, which keeps the favourite and the playtime
+    let id = game_id
+        .filter(|id| id.starts_with("custom_") && games.iter().all(|g| &g.id != id))
+        .unwrap_or_else(generate_custom_id);
+    let cg = CustomGame { id, name: name.trim().into(), executable: executable.trim().into() };
     let game = custom_game_to_game(&cg);
     games.push(cg);
     write_custom_games(&games)?;
@@ -692,42 +795,51 @@ async fn fetch_from_api() -> Result<Vec<Game>, String> {
     let rng = client.get(DISCORD_NON_GAMES_API_URL).header("User-Agent", "Disactivity/0.1.0")
         .send().await.map_err(|e| format!("Failed to fetch non-games: {}", e))?;
 
-    let mut games: Vec<Game> = rg.json().await.map_err(|e| format!("Failed to parse response: {}", e))?;
+    let raw: Vec<serde_json::Value> = rg.json().await.map_err(|e| format!("Failed to parse response: {}", e))?;
+    let mut games = parse_games(raw);
+    if games.is_empty() { return Err("The games catalogue came back empty".into()); }
     if rng.status().is_success() {
-        let non: Vec<Game> = rng.json().await.unwrap_or_default();
-        games.extend(non);
+        games.extend(parse_games(rng.json().await.unwrap_or_default()));
     }
-    Ok(games.into_iter().filter(|g| g.executables.as_ref().map_or(false, |e| !e.is_empty())).collect())
+    Ok(games)
 }
 
+/// Returns `{ games, from_cache }`. An outdated cache is served at once and refreshed
+/// in the background, followed by a `games-updated` event.
 #[tauri::command]
-async fn fetch_games(force_refresh: bool) -> Result<FetchGamesResponse, String> {
-    let cached = read_cache();
+async fn fetch_games(force_refresh: bool, app: tauri::AppHandle) -> Result<tauri::ipc::Response, String> {
     if !force_refresh {
-        if let Some(ref c) = cached {
-            if is_cache_valid(c) { return Ok(FetchGamesResponse { games: c.games.clone(), from_cache: true }); }
-        }
-    }
-    match fetch_from_api().await {
-        Ok(games) => {
-            if let Err(e) = write_cache(&games) { eprintln!("Warning: Failed to write cache: {}", e); }
-            Ok(FetchGamesResponse { games, from_cache: false })
-        }
-        Err(e) => {
-            // Fall back to stale cache rather than hard-failing
-            if let Some(c) = cached {
-                eprintln!("API failed ({}), serving stale cache ({} games)", e, c.games.len());
-                Ok(FetchGamesResponse { games: c.games, from_cache: true })
-            } else {
-                Err(e)
+        let content = get_cache_path().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
+        if let Ok(cache) = serde_json::from_str::<RawCache>(&content) {
+            if Utc::now().signed_duration_since(cache.timestamp).num_days() >= CACHE_EXPIRY_DAYS {
+                refresh_in_background(app);
             }
+            return Ok(tauri::ipc::Response::new(format!("{{\"from_cache\":true,\"games\":{}}}", cache.games.get())));
         }
     }
+    let games = fetch_from_api().await?;
+    if let Err(e) = write_cache(&games) { eprintln!("Warning: Failed to write cache: {}", e); }
+    let body = serde_json::json!({ "from_cache": false, "games": games }).to_string();
+    Ok(tauri::ipc::Response::new(body))
+}
+
+fn refresh_in_background(app: tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    if app.state::<AppState>().catalogue_refreshing.swap(true, Ordering::SeqCst) { return; }
+    tauri::async_runtime::spawn(async move {
+        let result = fetch_from_api().await.and_then(|games| write_cache(&games));
+        app.state::<AppState>().catalogue_refreshing.store(false, Ordering::SeqCst);
+        match result {
+            Ok(()) => { let _ = app.emit("games-updated", ()); }
+            Err(e) => eprintln!("[Disactivity] background refresh failed: {e}"),
+        }
+    });
 }
 
 #[tauri::command]
 fn get_cache_info() -> Option<String> {
-    Some(read_cache()?.timestamp.to_rfc3339())
+    let content = fs::read_to_string(get_cache_path()?).ok()?;
+    Some(serde_json::from_str::<RawCache>(&content).ok()?.timestamp.to_rfc3339())
 }
 
 // ─── Game execution ───────────────────────────────────────────────────────────
@@ -750,11 +862,15 @@ fn setup_game_executable(game_id: &str, exe_path: &str) -> Result<(tempfile::Tem
         .map_err(|e| format!("Failed to create temp directory: {}", e))?;
 
     let exe_path_normalized = exe_path.replace('\\', "/");
-    let parts: Vec<&str> = exe_path_normalized.split('/').collect();
+    // Catalogue data is remote: never let it climb out of the temp directory.
+    let parts: Vec<&str> = exe_path_normalized
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != "." && *p != ".." && !p.contains(':'))
+        .collect();
 
     let mut full_dir = temp_dir.path().to_path_buf();
     for part in &parts[..parts.len().saturating_sub(1)] {
-        if !part.is_empty() { full_dir = full_dir.join(part); }
+        full_dir = full_dir.join(part);
     }
     fs::create_dir_all(&full_dir).map_err(|e| format!("Failed to create directories: {}", e))?;
 
@@ -776,6 +892,7 @@ async fn download_game_icon(game_id: &str, icon_hash: &str, temp_dir: &Path) -> 
     );
     let bytes = reqwest::Client::new()
         .get(&url).header("User-Agent", "Disactivity/0.1.0")
+        .timeout(std::time::Duration::from_secs(4)) // the icon is cosmetic; don't hold up the start
         .send().await.ok()?.bytes().await.ok()?;
     let ico = png_to_ico(&bytes);
     let path = temp_dir.join("icon.ico");
@@ -812,126 +929,6 @@ fn png_to_ico(png: &[u8]) -> Vec<u8> {
     buf
 }
 
-// ─── Discord IPC Rich Presence ────────────────────────────────────────────────
-
-fn discord_write_frame<W: IoWrite>(pipe: &mut W, op: u32, payload: &serde_json::Value) -> std::io::Result<()> {
-    let json = serde_json::to_vec(payload)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    let mut frame = Vec::with_capacity(8 + json.len());
-    frame.extend_from_slice(&op.to_le_bytes());
-    frame.extend_from_slice(&(json.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&json);
-    pipe.write_all(&frame)
-}
-
-fn discord_read_frame<R: Read>(pipe: &mut R) -> std::io::Result<(u32, Vec<u8>)> {
-    let mut header = [0u8; 8];
-    pipe.read_exact(&mut header)?;
-    let op = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-    let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-    let mut body = vec![0u8; len];
-    pipe.read_exact(&mut body)?;
-    Ok((op, body))
-}
-
-fn discord_ipc_session_inner<S: Read + IoWrite>(
-    pipe: &mut S,
-    client_id: &str,
-    details: Option<&str>,
-    state_text: Option<&str>,
-    activity_type: u8,
-    large_image: Option<&str>,
-    slave_pid: Option<u32>,
-    shutdown_rx: std::sync::mpsc::Receiver<()>,
-) {
-    if discord_write_frame(pipe, 0, &serde_json::json!({"v": 1, "client_id": client_id})).is_err() {
-        return;
-    }
-    match discord_read_frame(pipe) {
-        Err(_) | Ok((2, _)) => return,
-        Ok(_) => {}
-    }
-    let start_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .saturating_sub(10);
-    let mut activity_obj = serde_json::json!({
-        "type": activity_type,
-        "timestamps": { "start": start_ts },
-        "details": details.unwrap_or(""),
-        "state": state_text.unwrap_or("via Disactivity"),
-    });
-    if let Some(img) = large_image {
-        activity_obj["assets"] = serde_json::json!({ "large_image": img });
-    }
-    let activity = serde_json::json!({
-        "cmd": "SET_ACTIVITY",
-        "args": {
-            "pid": slave_pid.unwrap_or_else(std::process::id),
-            "activity": activity_obj,
-        },
-        "nonce": start_ts.to_string()
-    });
-    if discord_write_frame(pipe, 1, &activity).is_err() { return; }
-    let _ = discord_read_frame(pipe);
-    loop {
-        match shutdown_rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-        }
-    }
-}
-
-/// Background thread: connects to Discord IPC, sets rich-presence, holds connection
-/// until `shutdown_rx` fires. Works on Windows (named pipe) and macOS/Linux (Unix socket).
-/// `activity_type`: 0 = Playing, 2 = Listening.
-fn discord_ipc_session(
-    client_id: String,
-    details: Option<String>,
-    state_text: Option<String>,
-    activity_type: u8,
-    large_image: Option<String>,
-    slave_pid: Option<u32>,
-    shutdown_rx: std::sync::mpsc::Receiver<()>,
-) {
-    #[cfg(windows)]
-    {
-        let mut pipe = match (0u8..10).find_map(|i| {
-            std::fs::OpenOptions::new()
-                .read(true).write(true)
-                .open(format!(r"\\.\pipe\discord-ipc-{}", i))
-                .ok()
-        }) {
-            Some(p) => p,
-            None => return,
-        };
-        discord_ipc_session_inner(&mut pipe, &client_id, details.as_deref(), state_text.as_deref(), activity_type, large_image.as_deref(), slave_pid, shutdown_rx);
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::net::UnixStream;
-        let dirs: Vec<String> = {
-            let mut v = Vec::new();
-            if let Ok(d) = std::env::var("XDG_RUNTIME_DIR") { v.push(d.clone()); v.push(format!("{}/snap.discord", d)); }
-            if let Ok(d) = std::env::var("TMPDIR") { v.push(d); }
-            v.push("/tmp".to_string());
-            v
-        };
-        let mut sock = match dirs.iter().find_map(|dir| {
-            (0u8..10).find_map(|i| UnixStream::connect(format!("{}/discord-ipc-{}", dir, i)).ok())
-        }) {
-            Some(s) => s,
-            None => return,
-        };
-        discord_ipc_session_inner(&mut sock, &client_id, details.as_deref(), state_text.as_deref(), activity_type, large_image.as_deref(), slave_pid, shutdown_rx);
-    }
-
-    #[cfg(not(any(windows, unix)))]
-    { let _ = shutdown_rx.recv(); }
-}
-
 // ─── Custom Rich Presence ─────────────────────────────────────────────────────
 
 #[tauri::command]
@@ -939,25 +936,30 @@ async fn set_custom_presence(
     client_id: String,
     details: Option<String>,
     state_text: Option<String>,
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<(), String> {
     if client_id.trim().is_empty() {
         return Err("Client ID cannot be empty".into());
     }
-    // Shut down any existing custom session first
-    drop(lock_or_recover(&state.custom_presence_shutdown).take());
-
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
-    let cid = client_id.trim().to_string();
-    thread::spawn(move || discord_ipc_session(cid, details, state_text, 0, None, None, rx));
-    *lock_or_recover(&state.custom_presence_shutdown) = Some(tx);
+    set_presence(&app, Some(discord::Presence {
+        client_id: client_id.trim().into(), details, state: state_text, ..Default::default()
+    }));
     Ok(())
 }
 
 #[tauri::command]
-fn clear_custom_presence(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    drop(lock_or_recover(&state.custom_presence_shutdown).take());
-    Ok(())
+fn clear_custom_presence(app: tauri::AppHandle) {
+    set_presence(&app, None);
+}
+
+/// Replace the custom presence and tell every open page, whoever changed it.
+fn set_presence(app: &tauri::AppHandle, presence: Option<discord::Presence>) {
+    let state = app.state::<AppState>();
+    let active = presence.is_some();
+    // Assigning drops the old sender, which ends the old session
+    *lock_or_recover(&state.custom_presence_shutdown) = presence.map(discord::spawn);
+    emit_remote_event(state.inner(), "presence", &serde_json::json!(active));
+    let _ = app.emit("presence-changed", active);
 }
 
 #[tauri::command]
@@ -1022,11 +1024,13 @@ fn run_idle_watcher(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         if get_idle_seconds() >= threshold_secs {
+            // Only stop games: the watchers and remote server must survive an AFK stop.
             if let Some(s) = app.try_state::<AppState>() {
-                cleanup_all_games(s.inner());
+                if stop_all_running(s.inner()) > 0 {
+                    notify_sessions(&app);
+                    let _ = app.emit("idle-games-stopped", ());
+                }
             }
-            // Notify the frontend so the UI updates immediately
-            let _ = app.emit("idle-games-stopped", ());
         }
     }
 }
@@ -1059,40 +1063,205 @@ fn set_idle_stop(
 
 // ─── start_game ───────────────────────────────────────────────────────────────
 
-async fn start_game_inner(
-    game_id: &str,
-    game_name: Option<&str>,
-    executables: &[Executable],
-    selected_executable: Option<&str>,
-    icon_hash: Option<&str>,
-) -> Result<(String, Child, tempfile::TempDir), String> {
-    let exe_path = if let Some(sel) = selected_executable {
-        sel.to_string()
+struct LaunchRequest {
+    game_id: String,
+    name: String,
+    executables: Vec<Executable>,
+    selected_executable: Option<String>,
+    icon_hash: Option<String>,
+    /// Run through the Steam library instead of an executable name.
+    steam_app_id: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct StartGameResponse {
+    path: String,
+    needs_discord_restart: bool,
+    discord_running: bool,
+}
+
+/// Put the helper in a job that Windows closes with us, so a crash or a forced quit
+/// cannot leave a fake game running forever.
+#[cfg(windows)]
+fn tie_to_app(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    static JOB: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    // SAFETY: plain Win32 calls with a zeroed, correctly sized struct. The job handle
+    // is deliberately kept open for the life of the process.
+    unsafe {
+        let job = *JOB.get_or_init(|| {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            );
+            job as isize
+        });
+        AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
+    }
+}
+
+#[cfg(not(windows))]
+fn tie_to_app(_: &Child) {}
+
+async fn spawn_helper(req: &LaunchRequest) -> Result<(PathBuf, Child, RunFiles, bool), String> {
+    let (files, exe, icon_dir, needs_restart) = if let Some(app_id) = req.steam_app_id {
+        let journal = steam::default_journal_path().ok_or("Could not determine config directory")?;
+        let run = steam::prepare(&steam::find_steam_root()?, &journal, app_id, &req.name, SLAVE_EXE)?;
+        let exe = run.exe_path.clone();
+        let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+        let restart = run.newly_registered;
+        (RunFiles::Steam(run), exe, dir, restart)
     } else {
-        select_best_executable(executables).ok_or("No suitable win32 executable found for this game")?
+        let exe_path = req.selected_executable.clone()
+            .or_else(|| select_best_executable(&req.executables))
+            .ok_or("No suitable win32 executable found for this game")?;
+        let (dir, exe) = setup_game_executable(&req.game_id, &exe_path)?;
+        let path = dir.path().to_path_buf();
+        (RunFiles::Temp(dir), exe, path, false)
     };
 
-    let (temp_dir, final_exe_path) = setup_game_executable(game_id, &exe_path)?;
-
-    let icon_path = if let Some(hash) = icon_hash {
-        download_game_icon(game_id, hash, temp_dir.path()).await
-    } else {
-        None
+    let icon_path = match req.icon_hash.as_deref() {
+        Some(hash) => download_game_icon(&req.game_id, hash, &icon_dir).await,
+        None => None,
     };
 
-    let mut cmd = Command::new(&final_exe_path);
-    cmd.arg(icon_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
-    if let Some(name) = game_name { cmd.arg(name); }
+    let process = Command::new(&exe)
+        .arg(icon_path.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
+        .arg(&req.name)
+        .spawn()
+        .map_err(|e| {
+            #[cfg(windows)]
+            if e.raw_os_error() == Some(4551) {
+                return "Windows blocked the game helper process (Smart App Control / Application Control Policy).\n\nTo fix: open Windows Security → App & browser control → Smart App Control settings → set to Off, then restart your PC.".to_string();
+            }
+            format!("Failed to start process: {}", e)
+        })?;
+    tie_to_app(&process);
+    Ok((exe, process, files, needs_restart))
+}
 
-    let process = cmd.spawn().map_err(|e| {
-        #[cfg(windows)]
-        if e.raw_os_error() == Some(4551) {
-            return "Windows blocked the game helper process (Smart App Control / Application Control Policy).\n\nTo fix: open Windows Security → App & browser control → Smart App Control settings → set to Off, then restart your PC.".to_string();
+/// Single entry point for starting a game, shared by the desktop UI and the remote.
+async fn launch_game(app: &tauri::AppHandle, req: LaunchRequest) -> Result<StartGameResponse, String> {
+    let state = app.state::<AppState>();
+    prune_exited(state.inner());
+    // Atomically reserve the slot — prevents the TOCTOU race between check and insert
+    {
+        let running = lock_or_recover(&state.running_games);
+        let mut starting = lock_or_recover(&state.starting_games);
+        if running.contains_key(&req.game_id) || !starting.insert(req.game_id.clone()) {
+            return Err("Game is already running or starting".into());
         }
-        format!("Failed to start process: {}", e)
-    })?;
+    }
+    let result = spawn_helper(&req).await;
+    let response = result.map(|(exe, process, files, needs_discord_restart)| {
+        let pid = process.id();
+        let large_image = req.icon_hash.as_ref()
+            .map(|h| format!("https://cdn.discordapp.com/app-icons/{}/{}.png", req.game_id, h));
+        // Custom games have no Discord application; only their process is detected.
+        let is_discord_app = req.game_id.bytes().all(|b| b.is_ascii_digit());
+        let ipc_shutdown = is_discord_app.then(|| discord::spawn(discord::Presence {
+            client_id: req.game_id.clone(),
+            details: Some(req.name.clone()),
+            state: Some("via Disactivity".into()),
+            activity_type: 0,
+            large_image,
+            pid: Some(pid),
+        }));
+        lock_or_recover(&state.running_games).insert(req.game_id.clone(), RunningGame {
+            process,
+            files,
+            ipc_shutdown,
+            name: req.name,
+            icon_hash: req.icon_hash,
+            started_at: Utc::now().timestamp_millis(),
+        });
+        StartGameResponse {
+            path: exe.to_string_lossy().into_owned(),
+            needs_discord_restart,
+            discord_running: discord::is_running(),
+        }
+    });
+    lock_or_recover(&state.starting_games).remove(&req.game_id);
+    if response.is_ok() { notify_sessions(app); }
+    response
+}
 
-    Ok((final_exe_path.to_string_lossy().to_string(), process, temp_dir))
+/// Kill the helper, clean its files up and return the history record.
+fn end_session(game_id: String, mut game: RunningGame) -> history::SessionRecord {
+    drop(game.ipc_shutdown.take()); // signals IPC thread to close pipe
+    let _ = game.process.kill(); // harmless if it already exited
+    let _ = game.process.wait();
+    history::SessionRecord {
+        game_id,
+        name: game.name,
+        icon_hash: game.icon_hash,
+        started_at: game.started_at,
+        ended_at: Utc::now().timestamp_millis(),
+        // game.files is dropped here, deleting the helper's folder
+    }
+}
+
+fn stop_all_running(state: &AppState) -> usize {
+    let games: Vec<_> = lock_or_recover(&state.running_games).drain().collect();
+    let records: Vec<_> = games.into_iter().map(|(id, g)| end_session(id, g)).collect();
+    let count = records.len();
+    history::record(records);
+    count
+}
+
+/// Drop games whose helper died on its own (e.g. killed from Task Manager).
+fn prune_exited(state: &AppState) {
+    let dead: Vec<_> = {
+        let mut running = lock_or_recover(&state.running_games);
+        let ids: Vec<String> = running.iter_mut()
+            .filter_map(|(id, g)| matches!(g.process.try_wait(), Ok(Some(_))).then(|| id.clone()))
+            .collect();
+        ids.into_iter().filter_map(|id| running.remove_entry(&id)).collect()
+    };
+    if !dead.is_empty() {
+        history::record(dead.into_iter().map(|(id, g)| end_session(id, g)).collect());
+    }
+}
+
+fn running_sessions(state: &AppState) -> Vec<RunningSession> {
+    prune_exited(state);
+    let mut sessions: Vec<_> = lock_or_recover(&state.running_games).iter()
+        .map(|(id, g)| RunningSession {
+            game_id: id.clone(),
+            name: g.name.clone(),
+            icon_hash: g.icon_hash.clone(),
+            started_at: g.started_at,
+        })
+        .collect();
+    sessions.sort_by_key(|s| s.started_at);
+    sessions
+}
+
+/// Tell every window and connected remote that the set of running games changed.
+fn notify_sessions(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let sessions = running_sessions(state.inner());
+        emit_remote_event(state.inner(), "sessions", &serde_json::json!(sessions));
+        let _ = app.emit("sessions-changed", sessions);
+    }
+}
+
+fn stop_game_impl(app: &tauri::AppHandle, game_id: String) {
+    let state = app.state::<AppState>();
+    let removed = lock_or_recover(&state.running_games).remove(&game_id);
+    if let Some(game) = removed {
+        history::record(vec![end_session(game_id, game)]);
+        notify_sessions(app);
+    }
 }
 
 #[tauri::command]
@@ -1102,68 +1271,24 @@ async fn start_game(
     executables: Vec<Executable>,
     selected_executable: Option<String>,
     icon_hash: Option<String>,
-    state: tauri::State<'_, AppState>,
-) -> Result<String, String> {
-    // Atomically reserve the slot — prevents the TOCTOU race between check and insert
-    {
-        let running = lock_or_recover(&state.running_games);
-        let mut starting = lock_or_recover(&state.starting_games);
-        if running.contains_key(&game_id) || starting.contains(&game_id) {
-            return Err("Game is already running or starting".into());
-        }
-        starting.insert(game_id.clone());
-    }
-
-    let result = start_game_inner(
-        &game_id, game_name.as_deref(),
-        &executables, selected_executable.as_deref(), icon_hash.as_deref(),
-    ).await;
-
-    lock_or_recover(&state.starting_games).remove(&game_id);
-
-    match result {
-        Ok((final_path, process, temp_dir)) => {
-            let slave_pid = process.id();
-            let ipc_shutdown = game_name.as_deref().map(|name| {
-                let (tx, rx) = std::sync::mpsc::channel::<()>();
-                let gid = game_id.clone();
-                let gname = name.to_string();
-                let large_image = icon_hash.as_ref().map(|h|
-                    format!("https://cdn.discordapp.com/app-icons/{}/{}.png", game_id, h)
-                );
-                thread::spawn(move || {
-                    discord_ipc_session(gid, Some(gname), Some("via Disactivity".into()), 0, large_image, Some(slave_pid), rx)
-                });
-                tx
-            });
-
-            lock_or_recover(&state.running_games).insert(
-                game_id.clone(),
-                RunningGame { process, temp_dir, ipc_shutdown },
-            );
-            Ok(final_path)
-        }
-        Err(e) => Err(e),
-    }
+    steam_app_id: Option<u32>,
+    app: tauri::AppHandle,
+) -> Result<StartGameResponse, String> {
+    launch_game(&app, LaunchRequest {
+        name: game_name.unwrap_or_else(|| "Game".into()),
+        game_id, executables, selected_executable, icon_hash, steam_app_id,
+    }).await
 }
 
 #[tauri::command]
-fn stop_game(game_id: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let mut running = lock_or_recover(&state.running_games);
-    if let Some(mut game) = running.remove(&game_id) {
-        drop(game.ipc_shutdown); // signals IPC thread to close pipe
-        match game.process.try_wait() {
-            Ok(None) => { let _ = game.process.kill(); let _ = game.process.wait(); }
-            _ => { let _ = game.process.wait(); }
-        }
-        // game.temp_dir (TempDir) auto-deletes here
-    }
+async fn stop_game(game_id: String, app: tauri::AppHandle) -> Result<(), String> {
+    stop_game_impl(&app, game_id);
     Ok(())
 }
 
 #[tauri::command]
-fn get_running_games(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
-    Ok(lock_or_recover(&state.running_games).keys().cloned().collect())
+fn get_running_sessions(state: tauri::State<'_, AppState>) -> Vec<RunningSession> {
+    running_sessions(state.inner())
 }
 
 fn set_minimize_to_tray_impl(state: &AppState, enabled: bool) {
@@ -1178,13 +1303,19 @@ fn set_minimize_to_tray(enabled: bool, state: tauri::State<'_, AppState>) -> Res
 
 // ─── Presence Profiles ────────────────────────────────────────────────────────
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct PresenceProfile {
     pub id: String,
     pub name: String,
     pub client_id: String,
     pub details: Option<String>,
     pub state_text: Option<String>,
+}
+
+impl From<PresenceProfile> for discord::Presence {
+    fn from(p: PresenceProfile) -> Self {
+        Self { client_id: p.client_id, details: p.details, state: p.state_text, ..Default::default() }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1232,62 +1363,50 @@ fn write_schedules(schedules: &[ScheduleEntry]) -> Result<(), String> {
     fs::write(&path, serde_json::to_string(schedules).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
+/// `dow`: 0 = Sunday. A schedule that crosses midnight belongs to the day it starts on.
+fn schedule_covers(s: &ScheduleEntry, dow: u8, minute_of_day: u16) -> bool {
+    let start = s.start_hour as u16 * 60 + s.start_minute as u16;
+    let end = s.end_hour as u16 * 60 + s.end_minute as u16;
+    let on = |day: u8| s.days.is_empty() || s.days.contains(&day);
+    // Equal times mean the whole day
+    s.enabled && if start < end {
+        on(dow) && (start..end).contains(&minute_of_day)
+    } else {
+        (on(dow) && minute_of_day >= start) || (on((dow + 6) % 7) && minute_of_day < end)
+    }
+}
+
 fn find_active_profile() -> Option<PresenceProfile> {
     use chrono::{Datelike, Timelike, Local};
     let now = Local::now();
-    let hour = now.hour() as u8;
-    let minute = now.minute() as u8;
-    let dow = now.weekday().num_days_from_sunday() as u8; // 0=Sun..6=Sat
-
-    let schedules = read_schedules();
-    let profiles = read_profiles();
-
-    let active = schedules.iter().find(|s| {
-        if !s.enabled { return false; }
-        if !s.days.is_empty() && !s.days.contains(&dow) { return false; }
-        let current_mins = hour as u16 * 60 + minute as u16;
-        let start_mins = s.start_hour as u16 * 60 + s.start_minute as u16;
-        let end_mins = s.end_hour as u16 * 60 + s.end_minute as u16;
-        if start_mins <= end_mins {
-            current_mins >= start_mins && current_mins < end_mins
-        } else {
-            // overnight schedule
-            current_mins >= start_mins || current_mins < end_mins
-        }
-    })?;
-
-    profiles.into_iter().find(|p| p.id == active.profile_id)
+    let minute = (now.hour() * 60 + now.minute()) as u16;
+    let dow = now.weekday().num_days_from_sunday() as u8;
+    let active = read_schedules().into_iter().find(|s| schedule_covers(s, dow, minute))?;
+    read_profiles().into_iter().find(|p| p.id == active.profile_id)
 }
 
 fn run_schedule_watcher(app: tauri::AppHandle, rx: std::sync::mpsc::Receiver<()>) {
-    let mut current_profile_id: Option<String> = None;
+    let mut current: Option<PresenceProfile> = None;
     let mut ipc_shutdown: Option<std::sync::mpsc::Sender<()>> = None;
-
     loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
+        // Comparing the whole profile also picks up edits to the active one
         let active = find_active_profile();
-        let new_id = active.as_ref().map(|p| p.id.clone());
-
-        if new_id != current_profile_id {
-            // Stop old session
+        if active != current {
             drop(ipc_shutdown.take());
-            current_profile_id = new_id.clone();
-
-            if let Some(profile) = active {
-                let (tx, session_rx) = std::sync::mpsc::channel::<()>();
-                let cid = profile.client_id.clone();
-                let details = profile.details.clone();
-                let state_text = profile.state_text.clone();
-                thread::spawn(move || discord_ipc_session(cid, details, state_text, 0, None, None, session_rx));
-                ipc_shutdown = Some(tx);
-            }
-            let _ = app.emit("schedule-profile-changed", new_id);
+            ipc_shutdown = active.clone().map(|p| discord::spawn(p.into()));
+            let _ = app.emit("schedule-profile-changed", active.as_ref().map(|p| p.id.clone()));
+            current = active;
         }
+        if watcher_stopped(&rx, 30) { break; }
     }
-    drop(ipc_shutdown);
+}
+
+/// Sleep between two checks of a background watcher; `true` = shut down.
+fn watcher_stopped(rx: &std::sync::mpsc::Receiver<()>, secs: u64) -> bool {
+    !matches!(
+        rx.recv_timeout(std::time::Duration::from_secs(secs)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    )
 }
 
 #[tauri::command]
@@ -1318,7 +1437,11 @@ fn update_profile(id: String, name: String, client_id: String, details: Option<S
 fn remove_profile(id: String) -> Result<(), String> {
     let mut profiles = read_profiles();
     profiles.retain(|p| p.id != id);
-    write_profiles(&profiles)
+    write_profiles(&profiles)?;
+    // Schedules without a profile can never do anything
+    let mut schedules = read_schedules();
+    schedules.retain(|s| s.profile_id != id);
+    write_schedules(&schedules)
 }
 
 #[tauri::command]
@@ -1337,9 +1460,10 @@ fn add_schedule(profile_id: String, label: String, start_hour: u8, start_minute:
 }
 
 #[tauri::command]
-fn update_schedule(id: String, enabled: bool, label: String, start_hour: u8, start_minute: u8, end_hour: u8, end_minute: u8, days: Vec<u8>) -> Result<(), String> {
+fn update_schedule(id: String, profile_id: String, enabled: bool, label: String, start_hour: u8, start_minute: u8, end_hour: u8, end_minute: u8, days: Vec<u8>) -> Result<(), String> {
     let mut schedules = read_schedules();
     if let Some(s) = schedules.iter_mut().find(|s| s.id == id) {
+        s.profile_id = profile_id;
         s.enabled = enabled; s.label = label;
         s.start_hour = start_hour; s.start_minute = start_minute;
         s.end_hour = end_hour; s.end_minute = end_minute;
@@ -1509,11 +1633,6 @@ fn run_media_watcher(client_id: String, app: tauri::AppHandle, rx: std::sync::mp
     let mut ipc_shutdown: Option<std::sync::mpsc::Sender<()>> = None;
 
     loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(15)) {
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-
         let current = get_now_playing();
         let changed = match (&last_playing, &current) {
             (None, None) => false,
@@ -1531,13 +1650,14 @@ fn run_media_watcher(client_id: String, app: tauri::AppHandle, rx: std::sync::mp
                     format!("{} - {}", np.artist, np.title)
                 };
                 let state_text = Some(format!("via {}", np.source));
-                let (tx, session_rx) = std::sync::mpsc::channel::<()>();
-                let cid = client_id.clone();
-                thread::spawn(move || discord_ipc_session(cid, Some(details), state_text, 2, None, None, session_rx));
-                ipc_shutdown = Some(tx);
+                ipc_shutdown = Some(discord::spawn(discord::Presence {
+                    client_id: client_id.clone(), details: Some(details), state: state_text,
+                    activity_type: 2, ..Default::default()
+                }));
             }
             let _ = app.emit("media-now-playing", last_playing.clone());
         }
+        if watcher_stopped(&rx, 15) { break; }
     }
     drop(ipc_shutdown);
 }
@@ -1553,7 +1673,7 @@ fn set_media_watcher_impl(
         let client_id = keys
             .media_client_id
             .filter(|k| !k.trim().is_empty())
-            .ok_or("No media app client ID configured")?;
+            .unwrap_or_else(|| DEFAULT_CLIENT_ID.into());
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         thread::spawn(move || run_media_watcher(client_id.trim().to_string(), app, rx));
         *lock_or_recover(&state.media_watcher_shutdown) = Some(tx);
@@ -1578,27 +1698,42 @@ pub struct IdeActivity {
     pub file: Option<String>,
 }
 
+/// `● main.rs - project - Visual Studio Code` (newer and mac builds use em dashes).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_vscode_title(title: &str) -> Option<IdeActivity> {
+    let normalized = title.replace(" \u{2014} ", " - ");
+    let at = normalized.rfind("Visual Studio Code")?;
+    let editor = if normalized[at..].contains("Insiders") { "VS Code Insiders" } else { "Visual Studio Code" };
+    let head = normalized[..at].strip_suffix(" - ")?;
+    let (file, project) = match head.rsplit_once(" - ") {
+        Some((file, project)) => (Some(file), project),
+        None => (None, head),
+    };
+    let clean = |s: &str| s.trim_start_matches('\u{25CF}').trim().to_string();
+    Some(IdeActivity { editor: editor.into(), project: Some(clean(project)), file: file.map(clean) })
+}
+
+/// `project – main.rs` (current) or `main.rs [project] — IntelliJ IDEA` (older).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_jetbrains_title(title: &str) -> (&str, Option<String>, Option<String>) {
+    let base = title.split(" \u{2014} ").next().unwrap_or(title).trim();
+    let own = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some((project, file)) = base.split_once(" \u{2013} ") {
+        return (base, own(file), own(project));
+    }
+    if let (Some(open), Some(close)) = (base.rfind('['), base.rfind(']')) {
+        if open < close { return (base, own(&base[..open]), own(&base[open + 1..close])); }
+    }
+    (base, None, own(base))
+}
+
 #[cfg(windows)]
 fn get_ide_activity() -> Option<IdeActivity> {
     let entries = get_window_entries();
     for (proc_name, title) in &entries {
-        // VSCode: "filename — project — Visual Studio Code"
         if proc_name == "code.exe" || proc_name == "code - insiders.exe" {
-            let editor = if proc_name.contains("insiders") { "VS Code Insiders" } else { "Visual Studio Code" };
-            let parts: Vec<&str> = title.split(" \u{2014} ").collect(); // em-dash separator
-            let (project, file) = match parts.len() {
-                1 => (None, None),
-                2 => (Some(parts[1].trim()), Some(parts[0].trim())),
-                _ => (parts.get(parts.len()-2).map(|s| s.trim()), Some(parts[0].trim())),
-            };
-            // Filter out non-project windows
-            if title.contains("Visual Studio Code") && !title.starts_with("Visual Studio Code") {
-                return Some(IdeActivity {
-                    editor: editor.to_string(),
-                    project: project.map(|s| s.replace(" - Visual Studio Code", "").replace(" \u{2014} Visual Studio Code", "").trim().to_string()),
-                    file: file.map(str::to_string),
-                });
-            }
+            if let Some(activity) = parse_vscode_title(title) { return Some(activity); }
+            continue;
         }
         // JetBrains IDEs
         let ide_name = if proc_name.starts_with("idea") { Some("IntelliJ IDEA") }
@@ -1608,13 +1743,7 @@ fn get_ide_activity() -> Option<IdeActivity> {
             else if proc_name.starts_with("rider") { Some("Rider") }
             else { None };
         if let Some(name) = ide_name {
-            // Title: "file [project] — IntelliJ IDEA"
-            let base = title.split(" \u{2014} ").next().unwrap_or(title);
-            let (file, project) = if let (Some(bi), Some(ei)) = (base.rfind('['), base.rfind(']')) {
-                (Some(base[..bi].trim().to_string()), Some(base[bi+1..ei].trim().to_string()))
-            } else {
-                (Some(base.trim().to_string()), None)
-            };
+            let (base, file, project) = parse_jetbrains_title(title);
             if !base.is_empty() {
                 return Some(IdeActivity { editor: name.to_string(), project, file });
             }
@@ -1664,9 +1793,10 @@ fn get_ide_activity() -> Option<IdeActivity> { None }
 
 // ─── Remote control types ─────────────────────────────────────────────────────
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 pub struct RemoteStatus {
     pub running_game_ids: Vec<String>,
+    pub sessions: Vec<RunningSession>,
     pub custom_presence_active: bool,
     pub schedule_active: bool,
     pub now_playing: Option<NowPlaying>,
@@ -1678,6 +1808,8 @@ pub struct RemoteServerInfo {
     pub port: u16,
     pub addresses: Vec<String>,
     pub pin_required: bool,
+    /// For building the link to share; never leaves this PC over the network.
+    pub pin: Option<String>,
     pub running: bool,
 }
 
@@ -1686,11 +1818,6 @@ fn run_ide_watcher(client_id: String, app: tauri::AppHandle, rx: std::sync::mpsc
     let mut ipc_shutdown: Option<std::sync::mpsc::Sender<()>> = None;
 
     loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-
         let current = get_ide_activity();
         let changed = match (&last_activity, &current) {
             (None, None) => false,
@@ -1704,13 +1831,13 @@ fn run_ide_watcher(client_id: String, app: tauri::AppHandle, rx: std::sync::mpsc
             if let Some(ide) = current {
                 let details = ide.file.clone().unwrap_or_else(|| ide.editor.clone());
                 let state_text = ide.project.clone().map(|p| format!("in {}", p)).or_else(|| Some(ide.editor.clone()));
-                let (tx, session_rx) = std::sync::mpsc::channel::<()>();
-                let cid = client_id.clone();
-                thread::spawn(move || discord_ipc_session(cid, Some(details), state_text, 0, None, None, session_rx));
-                ipc_shutdown = Some(tx);
+                ipc_shutdown = Some(discord::spawn(discord::Presence {
+                    client_id: client_id.clone(), details: Some(details), state: state_text, ..Default::default()
+                }));
             }
             let _ = app.emit("ide-activity", last_activity.clone());
         }
+        if watcher_stopped(&rx, 10) { break; }
     }
     drop(ipc_shutdown);
 }
@@ -1726,7 +1853,7 @@ fn set_ide_watcher_impl(
         let client_id = keys
             .ide_client_id
             .filter(|k| !k.trim().is_empty())
-            .ok_or("No IDE app client ID configured")?;
+            .unwrap_or_else(|| DEFAULT_CLIENT_ID.into());
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         thread::spawn(move || run_ide_watcher(client_id.trim().to_string(), app, rx));
         *lock_or_recover(&state.ide_watcher_shutdown) = Some(tx);
@@ -1740,7 +1867,7 @@ fn set_ide_watcher(enabled: bool, state: tauri::State<'_, AppState>, app: tauri:
 }
 
 /// Applies tray, idle, schedule, media, and IDE startup settings in one IPC round trip.
-#[derive(serde::Deserialize, Debug)]
+#[derive(serde::Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct StartupUiSettings {
     minimize_to_tray: bool,
@@ -1751,25 +1878,28 @@ struct StartupUiSettings {
     ide_enabled: bool,
 }
 
+// The UI sends `{ settings: {...} }`; the argument name is part of the IPC contract.
 #[tauri::command]
 fn apply_startup_ui_settings(
-    s: StartupUiSettings,
+    settings: StartupUiSettings,
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
-    set_minimize_to_tray_impl(state.inner(), s.minimize_to_tray);
-    set_idle_stop_impl(
-        state.inner(),
-        app.clone(),
-        s.idle_stop_enabled,
-        s.idle_stop_minutes,
-    );
-    set_schedule_watcher_impl(state.inner(), app.clone(), s.schedule_enabled);
-    if let Err(e) = set_media_watcher_impl(state.inner(), app.clone(), s.media_enabled) {
-        eprintln!("[Disactivity] set_media_watcher: {e}");
+    // Restarting a watcher drops its presence, so leave the unchanged ones alone
+    let before = lock_or_recover(&state.applied_settings).replace(settings.clone());
+    let before = before.as_ref();
+    set_minimize_to_tray_impl(state.inner(), settings.minimize_to_tray);
+    if before.map(|b| (b.idle_stop_enabled, b.idle_stop_minutes)) != Some((settings.idle_stop_enabled, settings.idle_stop_minutes)) {
+        set_idle_stop_impl(state.inner(), app.clone(), settings.idle_stop_enabled, settings.idle_stop_minutes);
     }
-    if let Err(e) = set_ide_watcher_impl(state.inner(), app, s.ide_enabled) {
-        eprintln!("[Disactivity] set_ide_watcher: {e}");
+    if before.map(|b| b.schedule_enabled) != Some(settings.schedule_enabled) {
+        set_schedule_watcher_impl(state.inner(), app.clone(), settings.schedule_enabled);
+    }
+    if before.map(|b| b.media_enabled) != Some(settings.media_enabled) {
+        set_media_watcher_impl(state.inner(), app.clone(), settings.media_enabled)?;
+    }
+    if before.map(|b| b.ide_enabled) != Some(settings.ide_enabled) {
+        set_ide_watcher_impl(state.inner(), app, settings.ide_enabled)?;
     }
     Ok(())
 }
@@ -1783,9 +1913,31 @@ fn get_ide_status() -> Option<IdeActivity> { get_ide_activity() }
 struct RemoteQueryPin {
     #[serde(default)]
     pin: Option<String>,
+    /// Game search; without it `/api/games` returns the full list.
+    #[serde(default)]
+    q: Option<String>,
 }
 
-fn remote_request_authenticated(
+const MAX_PIN_FAILURES: u32 = 10;
+const PIN_LOCKOUT: std::time::Duration = std::time::Duration::from_secs(60);
+static PIN_FAILURES: Mutex<Option<(u32, std::time::Instant)>> = Mutex::new(None);
+
+/// PINs are short, so guessing has to be slow: ten misses block everyone for a minute.
+fn remote_request_authenticated(expected: &Option<String>, headers: &axum::http::HeaderMap, q_pin: Option<&str>) -> bool {
+    if expected.as_deref().unwrap_or_default().is_empty() { return true; }
+    let mut failures = lock_or_recover(&PIN_FAILURES);
+    if failures.is_some_and(|(_, last)| last.elapsed() >= PIN_LOCKOUT) { *failures = None; }
+    if failures.is_some_and(|(n, _)| n >= MAX_PIN_FAILURES) { return false; }
+    if pin_matches(expected, headers, q_pin) { *failures = None; return true; }
+    let has_guess = q_pin.is_some_and(|p| !p.is_empty())
+        || headers.contains_key("x-pin") || headers.contains_key(axum::http::header::AUTHORIZATION);
+    if has_guess {
+        *failures = Some((failures.map_or(0, |(n, _)| n) + 1, std::time::Instant::now()));
+    }
+    false
+}
+
+fn pin_matches(
     expected: &Option<String>,
     headers: &axum::http::HeaderMap,
     q_pin: Option<&str>,
@@ -1862,9 +2014,50 @@ fn ipv4_sort_key(a: &Ipv4Addr) -> (u8, u32) {
     (tier, a.to_bits())
 }
 
+/// Best 50 matches with only the fields the phone page needs; favourites when not searching.
+fn search_for_remote(games: Vec<Game>, query: &str) -> Vec<serde_json::Value> {
+    let query = query.trim().to_lowercase();
+    let mut hits: Vec<(u8, Game)> = if query.is_empty() {
+        let favorites: HashSet<String> = favorites::get_favorites().into_iter().collect();
+        games.into_iter().filter(|g| favorites.contains(&g.id) || g.id.starts_with("custom_")).map(|g| (0, g)).collect()
+    } else {
+        games.into_iter().filter_map(|g| {
+            let name = g.name.to_lowercase();
+            let rank = if name == query { 0 }
+                else if name.starts_with(&query) { 1 }
+                else if name.contains(&query) { 2 }
+                else if g.aliases.iter().any(|a| a.to_lowercase().contains(&query)) { 3 }
+                else { return None };
+            Some((rank, g))
+        }).collect()
+    };
+    hits.sort_by(|(a, x), (b, y)| a.cmp(b).then(x.name.len().cmp(&y.name.len())));
+    hits.into_iter().take(50)
+        .map(|(_, g)| serde_json::json!({ "id": g.id, "name": g.name, "icon_hash": g.icon_hash }))
+        .collect()
+}
+
+/// The same status the phone page gets. Off the main thread: it looks at every open window.
+#[tauri::command(async)]
+fn get_remote_status(state: tauri::State<'_, AppState>) -> RemoteStatus {
+    build_remote_status(state.inner())
+}
+
+/// Turns away requests that another website makes through a browser on this network:
+/// scripts send a foreign `Origin`, and DNS rebinding shows up as a foreign `Host`.
+fn is_direct_request(headers: &axum::http::HeaderMap) -> bool {
+    let text = |name| headers.get(name).and_then(|v: &axum::http::HeaderValue| v.to_str().ok());
+    let Some(host) = text("host") else { return false };
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    let local = name.parse::<std::net::Ipv4Addr>().is_ok() || name == "localhost" || name.ends_with(".local");
+    local && text("origin").is_none_or(|o| o.strip_prefix("http://") == Some(host))
+}
+
 fn build_remote_status(state: &AppState) -> RemoteStatus {
+    let sessions = running_sessions(state);
     RemoteStatus {
-        running_game_ids: lock_or_recover(&state.running_games).keys().cloned().collect(),
+        running_game_ids: sessions.iter().map(|s| s.game_id.clone()).collect(),
+        sessions,
         custom_presence_active: lock_or_recover(&state.custom_presence_shutdown).is_some(),
         schedule_active: lock_or_recover(&state.schedule_watcher_shutdown).is_some(),
         now_playing: get_now_playing(),
@@ -1888,7 +2081,6 @@ async fn run_remote_server(
         response::{IntoResponse, Response},
         Json,
     };
-    use tower_http::cors::{Any, CorsLayer};
     use std::sync::Arc;
 
     #[derive(Clone)]
@@ -1896,13 +2088,16 @@ async fn run_remote_server(
         app: tauri::AppHandle,
         pin: Option<String>,
         event_tx: broadcast::Sender<String>,
+        /// Turns true when the server stops; open event streams must end then.
+        closing: tokio::sync::watch::Receiver<bool>,
     }
 
     fn unauth() -> Response {
         (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "PIN required"}))).into_response()
     }
 
-    let ctx = Arc::new(Ctx { app, pin, event_tx });
+    let (closing_tx, closing) = tokio::sync::watch::channel(false);
+    let ctx = Arc::new(Ctx { app, pin, event_tx, closing });
 
     let app_routes = Router::new()
         // Mobile: serve web UI (opens in phone browser) — was 404 on `/` before
@@ -1932,16 +2127,13 @@ async fn run_remote_server(
                 let ctx = ctx.clone();
                 async move {
                     if !remote_request_authenticated(&ctx.pin, &headers, q.pin.as_deref()) { return unauth(); }
+                    // Steam-only titles need a one-time consent on the PC, so the remote skips them.
                     let mut games = read_cache().map(|c| c.games).unwrap_or_default();
-                    // Append custom games (converted to Game shape)
-                    let custom_as_games: Vec<Game> = read_custom_games().into_iter().map(|cg| Game {
-                        id: cg.id,
-                        name: cg.name,
-                        icon_hash: None,
-                        executables: Some(vec![Executable { name: cg.executable, os: None }]),
-                        aliases: vec![],
-                    }).collect();
-                    games.extend(custom_as_games);
+                    games.retain(Game::has_windows_executable);
+                    games.extend(read_custom_games().iter().map(custom_game_to_game));
+                    if let Some(query) = q.q.as_deref() {
+                        return Json(search_for_remote(games, query)).into_response();
+                    }
                     Json(games).into_response()
                 }
             }
@@ -1957,45 +2149,19 @@ async fn run_remote_server(
                         Some(id) => id.to_string(),
                         None => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "game_id required"}))).into_response(),
                     };
-                    let mut all_games = read_cache().map(|c| c.games).unwrap_or_default();
-                    let custom_converted: Vec<Game> = read_custom_games().into_iter().map(|cg| Game {
-                        id: cg.id,
-                        name: cg.name,
-                        icon_hash: None,
-                        executables: Some(vec![Executable { name: cg.executable, os: None }]),
-                        aliases: vec![],
-                    }).collect();
-                    all_games.extend(custom_converted);
-                    if let Some(game) = all_games.into_iter().find(|g| g.id == game_id) {
-                        let app = ctx.app.clone();
-                        tokio::spawn(async move {
-                            if let Some(state) = app.try_state::<AppState>() {
-                                let exes = game.executables.as_deref().unwrap_or(&[]);
-                                if !exes.is_empty() {
-                                    if let Ok((_, process, temp_dir)) = start_game_inner(
-                                        &game.id,
-                                        Some(&game.name),
-                                        exes,
-                                        None,
-                                        game.icon_hash.as_deref(),
-                                    ).await {
-                                        let slave_pid = process.id();
-                                        let large_image = game.icon_hash.as_ref().map(|h|
-                                            format!("https://cdn.discordapp.com/app-icons/{}/{}.png", game.id, h)
-                                        );
-                                        let (tx, rx) = std::sync::mpsc::channel::<()>();
-                                        let cid = game.id.clone();
-                                        let gname = game.name.clone();
-                                        thread::spawn(move || discord_ipc_session(cid, Some(gname), None, 0, large_image, Some(slave_pid), rx));
-                                        let rg = RunningGame { process, temp_dir, ipc_shutdown: Some(tx) };
-                                        lock_or_recover(&state.running_games).insert(game.id, rg);
-                                    }
-                                }
-                            }
-                        });
-                        (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
-                    } else {
-                        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "game not found"}))).into_response()
+                    let game = read_custom_games().iter().map(custom_game_to_game).find(|g| g.id == game_id)
+                        .or_else(|| read_cache()?.games.into_iter().find(|g| g.id == game_id));
+                    let Some(game) = game else {
+                        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "game not found"}))).into_response();
+                    };
+                    let request = LaunchRequest {
+                        game_id: game.id, name: game.name, icon_hash: game.icon_hash,
+                        executables: game.executables.unwrap_or_default(),
+                        selected_executable: None, steam_app_id: None,
+                    };
+                    match launch_game(&ctx.app, request).await {
+                        Ok(_) => Json(serde_json::json!({"ok": true})).into_response(),
+                        Err(e) => (StatusCode::CONFLICT, Json(serde_json::json!({"error": e}))).into_response(),
                     }
                 }
             }
@@ -2011,13 +2177,7 @@ async fn run_remote_server(
                         Some(id) => id.to_string(),
                         None => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "game_id required"}))).into_response(),
                     };
-                    if let Some(s) = ctx.app.try_state::<AppState>() {
-                        let mut running = lock_or_recover(&s.running_games);
-                        if let Some(mut game) = running.remove(&game_id) {
-                            drop(game.ipc_shutdown.take());
-                            let _ = game.process.kill();
-                        }
-                    }
+                    stop_game_impl(&ctx.app, game_id);
                     (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
                 }
             }
@@ -2044,18 +2204,9 @@ async fn run_remote_server(
                         Some(id) => id.to_string(),
                         None => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "profile_id required"}))).into_response(),
                     };
-                    if let Some(s) = ctx.app.try_state::<AppState>() {
-                        let profiles = read_profiles();
-                        if let Some(profile) = profiles.into_iter().find(|p| p.id == pid) {
-                            drop(lock_or_recover(&s.custom_presence_shutdown).take());
-                            let (tx, rx) = std::sync::mpsc::channel::<()>();
-                            let cid = profile.client_id.clone();
-                            let details = profile.details.clone();
-                            let state_text = profile.state_text.clone();
-                            thread::spawn(move || discord_ipc_session(cid, details, state_text, 0, None, None, rx));
-                            *lock_or_recover(&s.custom_presence_shutdown) = Some(tx);
-                            return (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response();
-                        }
+                    if let Some(profile) = read_profiles().into_iter().find(|p| p.id == pid) {
+                        set_presence(&ctx.app, Some(profile.into()));
+                        return (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response();
                     }
                     (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "profile not found"}))).into_response()
                 }
@@ -2068,9 +2219,7 @@ async fn run_remote_server(
                 let ctx = ctx.clone();
                 async move {
                     if !remote_request_authenticated(&ctx.pin, &headers, q.pin.as_deref()) { return unauth(); }
-                    if let Some(s) = ctx.app.try_state::<AppState>() {
-                        drop(lock_or_recover(&s.custom_presence_shutdown).take());
-                    }
+                    set_presence(&ctx.app, None);
                     (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
                 }
             }
@@ -2083,18 +2232,21 @@ async fn run_remote_server(
                 async move {
                     if !remote_request_authenticated(&ctx.pin, &headers, q.pin.as_deref()) { return unauth(); }
                     let mut rx = ctx.event_tx.subscribe();
+                    let mut closing = ctx.closing.clone();
                     ws.on_upgrade(move |mut socket: WebSocket| async move {
                         loop {
                             tokio::select! {
-                                msg = rx.recv() => {
-                                    match msg {
-                                        Ok(text) => {
-                                            if socket.send(Message::Text(text.into())).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                        Err(_) => break,
+                                _ = closing.changed() => break,
+                                incoming = socket.recv() => {
+                                    // The phone went away; anything else it sends is ignored
+                                    if !matches!(incoming, Some(Ok(_))) { break; }
+                                }
+                                msg = rx.recv() => match msg {
+                                    Ok(text) => {
+                                        if socket.send(Message::Text(text)).await.is_err() { break; }
                                     }
+                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(_) => break,
                                 }
                             }
                         }
@@ -2103,12 +2255,13 @@ async fn run_remote_server(
             }
         }));
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
-    let router = app_routes.layer(cors);
+    // No CORS headers on purpose: the phone page is served from this origin, and any
+    // other website the user visits must not be able to drive the app.
+    let router = app_routes.layer(axum::middleware::from_fn(
+        |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            if is_direct_request(request.headers()) { next.run(request).await } else { StatusCode::FORBIDDEN.into_response() }
+        },
+    ));
 
     // mDNS advertisement (best-effort; failures are silently ignored)
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(REMOTE_DEFAULT_PORT);
@@ -2131,7 +2284,10 @@ async fn run_remote_server(
     });
 
     axum::serve(listener, router)
-        .with_graceful_shutdown(async move { let _ = shutdown_rx.await; })
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+            let _ = closing_tx.send(true);
+        })
         .await
         .ok();
 
@@ -2159,14 +2315,16 @@ async fn set_remote_server(
     drop(lock_or_recover(&state.remote_event_tx).take());
 
     let actual_port = port.unwrap_or(REMOTE_DEFAULT_PORT);
+    if enabled && actual_port < 1024 { return Err("Choose a port between 1024 and 65535".into()); }
 
-    *lock_or_recover(&state.remote_pin_protected) = false;
+    *lock_or_recover(&state.remote_pin) = None;
 
     if !enabled {
         return Ok(RemoteServerInfo {
             port: actual_port,
             addresses: vec![],
             pin_required: false,
+            pin: None,
             running: false,
         });
     }
@@ -2185,7 +2343,7 @@ async fn set_remote_server(
     *lock_or_recover(&state.remote_server_shutdown) = Some(shutdown_tx);
     *lock_or_recover(&state.remote_event_tx) = Some(event_tx.clone());
     *lock_or_recover(&state.remote_port) = actual_port;
-    *lock_or_recover(&state.remote_pin_protected) = pin_effective.is_some();
+    *lock_or_recover(&state.remote_pin) = pin_effective.clone();
 
     let app_clone = app.clone();
     let pin_clone = pin_effective.clone();
@@ -2198,6 +2356,7 @@ async fn set_remote_server(
         port: actual_port,
         addresses: get_local_ips(actual_port),
         pin_required: pin_effective.is_some(),
+        pin: pin_effective,
         running: true,
     })
 }
@@ -2206,16 +2365,16 @@ async fn set_remote_server(
 fn get_remote_server_info(state: tauri::State<'_, AppState>) -> RemoteServerInfo {
     let running = lock_or_recover(&state.remote_server_shutdown).is_some();
     let port = *lock_or_recover(&state.remote_port);
-    let pin_req = *lock_or_recover(&state.remote_pin_protected);
+    let pin = lock_or_recover(&state.remote_pin).clone().filter(|_| running);
     RemoteServerInfo {
         port,
         addresses: if running { get_local_ips(port) } else { vec![] },
-        pin_required: if running { pin_req } else { false },
+        pin_required: pin.is_some(),
+        pin,
         running,
     }
 }
 
-#[allow(dead_code)]
 fn emit_remote_event(state: &AppState, event: &str, data: &serde_json::Value) {
     if let Some(tx) = lock_or_recover(&state.remote_event_tx).as_ref() {
         let msg = serde_json::json!({"event": event, "data": data});
@@ -2234,14 +2393,8 @@ fn cleanup_all_games(state: &AppState) {
     drop(lock_or_recover(&state.ide_watcher_shutdown).take());
     if let Ok(mut g) = state.remote_server_shutdown.lock() { drop(g.take()); }
 
-    if let Ok(mut running) = state.running_games.lock() {
-        for (_, mut game) in running.drain() {
-            drop(game.ipc_shutdown);
-            let _ = game.process.kill();
-            let _ = game.process.wait();
-            // game.temp_dir (TempDir) auto-deletes here
-        }
-    }
+    stop_all_running(state);
+    if let Some(journal) = steam::default_journal_path() { steam::cleanup_registrations(&journal); }
     // Clean up the disactivity base dir for any stragglers from previous runs
     let base = std::env::temp_dir().join("disactivity");
     if base.exists() { let _ = fs::remove_dir_all(&base); }
@@ -2249,9 +2402,20 @@ fn cleanup_all_games(state: &AppState) {
 
 // ─── App entrypoint ───────────────────────────────────────────────────────────
 
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Must come first. The app hides in the tray, so launching it again is common; a
+        // second copy would delete the files of the games the first one is running.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main_window(app)))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -2268,9 +2432,16 @@ pub fn run() {
             remote_server_shutdown: Mutex::new(None),
             remote_event_tx: Mutex::new(None),
             remote_port: Mutex::new(REMOTE_DEFAULT_PORT),
-            remote_pin_protected: Mutex::new(false),
+            remote_pin: Mutex::new(None),
+            applied_settings: Mutex::new(None),
+            catalogue_refreshing: Default::default(),
         })
         .setup(|app| {
+            // Leftovers of a crashed run; single-instance guarantees nobody is using them
+            let _ = fs::remove_dir_all(std::env::temp_dir().join("disactivity"));
+            // Repair Steam's library if a previous run crashed before cleaning up
+            if let Some(journal) = steam::default_journal_path() { steam::cleanup_registrations(&journal); }
+
             // Apply Mica backdrop on Windows 11; no-op on other platforms
             #[cfg(target_os = "windows")]
             if let Some(win) = app.get_webview_window("main") {
@@ -2281,7 +2452,8 @@ pub fn run() {
             let show_item = MenuItem::with_id(app, "show", "Show Disactivity", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &sep, &quit_item])?;
+            let stop_item = MenuItem::with_id(app, "stop_all", "Stop all games", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &stop_item, &sep, &quit_item])?;
 
             let icon = app.default_window_icon().expect("no default window icon").clone();
 
@@ -2290,13 +2462,11 @@ pub fn run() {
                 .menu(&menu)
                 .tooltip("Disactivity")
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show(); let _ = win.set_focus();
-                        }
+                    "show" => show_main_window(app),
+                    "stop_all" => {
+                        if stop_all_running(app.state::<AppState>().inner()) > 0 { notify_sessions(app); }
                     }
                     "quit" => {
-                        if let Some(s) = app.try_state::<AppState>() { cleanup_all_games(s.inner()); }
                         app.exit(0);
                     }
                     _ => {}
@@ -2308,7 +2478,7 @@ pub fn run() {
                         let app = tray.app_handle();
                         if let Some(win) = app.get_webview_window("main") {
                             if win.is_visible().unwrap_or(false) { let _ = win.hide(); }
-                            else { let _ = win.show(); let _ = win.set_focus(); }
+                            else { show_main_window(app); }
                         }
                     }
                 })
@@ -2320,7 +2490,9 @@ pub fn run() {
             get_cache_info,
             start_game,
             stop_game,
-            get_running_games,
+            get_running_sessions,
+            history::get_history,
+            history::clear_history,
             favorites::get_favorites,
             favorites::add_favorite,
             favorites::add_favorites_if_missing,
@@ -2354,8 +2526,11 @@ pub fn run() {
             apply_startup_ui_settings,
             set_remote_server,
             get_remote_server_info,
+            get_remote_status,
         ])
         .on_window_event(|window, event| {
+            // The mini popup simply closes; only the main window hides to tray or quits.
+            if window.label() != "main" { return; }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 let minimize = app.try_state::<AppState>()
@@ -2365,11 +2540,113 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {
-                    if let Some(s) = app.try_state::<AppState>() { cleanup_all_games(s.inner()); }
                     app.exit(0);
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // The one place every way out passes through: quit, close and restart-to-update
+            if let tauri::RunEvent::Exit = event { cleanup_all_games(app.state::<AppState>().inner()); }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalogue_keeps_steam_only_titles_and_survives_bad_entries() {
+        let games = parse_games(vec![
+            serde_json::json!({"id": "1", "name": "Exe", "executables": [{"name": "a/b.exe", "os": "win32"}]}),
+            serde_json::json!({"id": "2", "name": "Steam", "aliases": [], "third_party_skus": [
+                {"distributor": "xbox", "id": "ABC"}, {"distributor": "steam", "id": "730"}]}),
+            serde_json::json!({"id": "3", "name": "Nothing", "aliases": []}),
+            serde_json::json!({"id": 4, "broken": true}),
+        ]);
+        assert_eq!(games.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+        assert!(games[0].has_windows_executable() && games[0].steam_app_id.is_none());
+        assert!(!games[1].has_windows_executable());
+        assert_eq!(games[1].steam_app_id, Some(730));
+
+        // What we write must survive the trip through the cache file, without padding
+        let json = serde_json::to_string(&games[1]).unwrap();
+        assert_eq!(json, r#"{"id":"2","name":"Steam","steam_app_id":730}"#);
+        assert_eq!(serde_json::from_str::<Game>(&json).unwrap().steam_app_id, Some(730));
+    }
+
+    fn schedule(start: u8, end: u8, days: Vec<u8>) -> ScheduleEntry {
+        ScheduleEntry {
+            id: String::new(), profile_id: String::new(), label: String::new(),
+            start_hour: start, start_minute: 0, end_hour: end, end_minute: 0, days, enabled: true,
+        }
+    }
+
+    #[test]
+    fn overnight_schedules_belong_to_the_day_they_start() {
+        let friday_night = schedule(22, 2, vec![5]);
+        assert!(schedule_covers(&friday_night, 5, 23 * 60));
+        assert!(schedule_covers(&friday_night, 6, 60)); // Saturday 01:00
+        assert!(!schedule_covers(&friday_night, 5, 60)); // Friday 01:00
+        assert!(!schedule_covers(&friday_night, 6, 23 * 60));
+        assert!(schedule_covers(&schedule(22, 2, vec![6]), 0, 60)); // Saturday into Sunday
+        let work = schedule(9, 17, vec![]);
+        assert!(schedule_covers(&schedule(8, 8, vec![2]), 3, 60) && !schedule_covers(&schedule(8, 8, vec![2]), 3, 9 * 60));
+        assert!(schedule_covers(&work, 3, 9 * 60) && !schedule_covers(&work, 3, 17 * 60));
+    }
+
+    #[test]
+    fn editor_titles() {
+        let parse = |t| parse_vscode_title(t).map(|a| (a.file.unwrap_or_default(), a.project.unwrap_or_default()));
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(parse("\u{25CF} lib.rs - app - Visual Studio Code"), pair("lib.rs", "app"));
+        assert_eq!(parse("lib.rs \u{2014} app \u{2014} Visual Studio Code"), pair("lib.rs", "app"));
+        assert_eq!(parse("app - Visual Studio Code"), pair("", "app"));
+        assert_eq!(parse("Visual Studio Code"), None);
+        assert_eq!(parse_jetbrains_title("app \u{2013} Main.kt").1.as_deref(), Some("Main.kt"));
+        assert_eq!(parse_jetbrains_title("Main.kt [app] \u{2014} IntelliJ IDEA").2.as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn pin_guessing_is_locked_out() {
+        let pin = Some("1234".to_string());
+        let none = axum::http::HeaderMap::new();
+        for _ in 0..20 { assert!(!remote_request_authenticated(&pin, &none, None)); } // no guess, no penalty
+        assert!(remote_request_authenticated(&pin, &none, Some("1234")));
+        for _ in 0..MAX_PIN_FAILURES { assert!(!remote_request_authenticated(&pin, &none, Some("0"))); }
+        assert!(!remote_request_authenticated(&pin, &none, Some("1234")));
+        *lock_or_recover(&PIN_FAILURES) = None;
+    }
+
+    #[test]
+    fn remote_refuses_other_websites() {
+        let check = |host: &str, origin: Option<&str>| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert("host", host.parse().unwrap());
+            if let Some(o) = origin { h.insert("origin", o.parse().unwrap()); }
+            is_direct_request(&h)
+        };
+        assert!(check("192.168.1.5:7523", None));
+        assert!(check("192.168.1.5:7523", Some("http://192.168.1.5:7523")));
+        assert!(!check("192.168.1.5:7523", Some("https://evil.example")));
+        assert!(!check("evil.example:7523", None));
+        assert!(!is_direct_request(&axum::http::HeaderMap::new()));
+    }
+
+    #[test]
+    fn phone_search_ranks_and_limits() {
+        let games = parse_games(["Doom Eternal", "The Doomed", "DOOM"].iter().enumerate().map(|(i, n)|
+            serde_json::json!({"id": i.to_string(), "name": n, "executables": [{"name": "a.exe", "os": "win32"}]})).collect());
+        let names: Vec<_> = search_for_remote(games, " doom ").iter().map(|g| g["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names, ["DOOM", "Doom Eternal", "The Doomed"]);
+    }
+
+    #[test]
+    fn executable_paths_stay_inside_the_temp_dir() {
+        let (dir, exe) = setup_game_executable("t", "../../C:/x/../game.exe").unwrap();
+        assert!(exe.starts_with(dir.path()));
+        assert!(exe.exists());
+        assert!(setup_game_executable("t", "..").is_err());
+    }
 }

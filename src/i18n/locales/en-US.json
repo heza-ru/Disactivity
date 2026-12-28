@@ -4,12 +4,14 @@
   },
   "search": {
     "placeholder": "Search games by name or ID...",
-    "button": "Search"
+    "button": "Search",
+    "clear": "Clear search"
   },
   "actions": {
     "refresh": "Refresh",
     "run": "Run",
-    "stop": "Stop"
+    "stop": "Stop",
+    "retry": "Try again"
   },
   "loading": {
     "games": "Loading games...",
@@ -50,10 +52,13 @@
     "customNamePlaceholder": "e.g. My Game",
     "customExe": "Executable name",
     "customExePlaceholder": "e.g. mygame.exe",
-    "customExeHint": "The exact .exe filename that will be detected when the process is running.",
+    "customExeHint": "The .exe name Discord looks for. The extension is added if you leave it out.",
     "customAdded": "Custom game added",
     "customDeleted": "Custom game removed",
-    "deleteCustom": "Remove custom game"
+    "deleteCustom": "Remove custom game",
+    "runViaSteam": "Run via Steam library",
+    "steamOnly": "Detected through your Steam library. Steam must be installed.",
+    "played": "· {{time}} played"
   },
   "gameDetails": {
     "open": "View details for {{name}}",
@@ -89,16 +94,24 @@
     "noGames": "No games to display"
   },
   "emptyState": {
-    "noGamesFound": "No games found matching your search."
+    "noGamesFound": "No games found matching your search.",
+    "all": "The game list is empty. Refresh it to try again.",
+    "running": "Nothing is running right now.",
+    "favorites": "No favorites yet. Use the star on a game to keep it here.",
+    "custom": "No custom games yet. Add one with the + button.",
+    "steam": "No Steam-only games in the list. Refresh it to load them.",
+    "showAll": "Show all games",
+    "loadFailed": "Couldn't download the game list. Check your connection."
   },
   "shortcuts": {
-    "hint": "Tip: Press / or Ctrl+F to focus search · Escape to clear"
+    "hint": "Ctrl+K for commands · / to search · Ctrl+1–5 to switch tabs"
   },
   "nav": {
     "home": "Home",
     "settings": "Settings",
     "remote": "Remote",
-    "about": "About"
+    "about": "About",
+    "activity": "Activity"
   },
   "remote": {
     "title": "Mobile Remote",
@@ -113,18 +126,22 @@
     "pinPlaceholder": "4-digit PIN",
     "connectFrom": "Connect from your device",
     "connectHint": "Open the copied link on your phone (same Wi‑Fi as this PC). If you use a PIN, the link includes it so the browser can authenticate. You can also add ?pin= to the URL manually.",
-    "copy": "Copy"
+    "copy": "Copy",
+    "noPin": "Without a PIN, anyone on your network can control the app."
   },
   "home": {
     "recentlyPlayed": "Recently Played",
-    "allGames": "All Games"
+    "allGames": "All Games",
+    "surprise": "Surprise me",
+    "results": "Results"
   },
   "discovery": {
     "trending": "Trending Now",
     "newReleases": "New Releases",
     "setupTitle": "Unlock Game Discovery",
     "setupDesc": "Trending and new releases are powered by FreeToGame. Add a RAWG API key in Advanced settings for higher-quality data.",
-    "configure": "Configure"
+    "configure": "Configure",
+    "inLibrary": "In library"
   },
   "apiKeys": {
     "title": "API & Discovery",
@@ -136,7 +153,9 @@
     "igdbDesc": "Adds genres, release dates, ratings and descriptions to game details. Get credentials at dev.twitch.tv.",
     "save": "Save API Keys",
     "saved": "API keys saved",
-    "storageNote": "Keys are stored locally in your config directory and never sent to any third-party server."
+    "storageNote": "Keys are kept in your system's credential store and only sent to the service they belong to.",
+    "show": "Show",
+    "hide": "Hide"
   },
   "settings": {
     "title": "Settings",
@@ -172,11 +191,18 @@
     "ideWatcher": "IDE activity",
     "ideWatcherDesc": "Show your current file and project in your activity status when VS Code or JetBrains IDEs are open.",
     "mediaClientId": "Music App Client ID",
-    "mediaClientIdDesc": "Client ID of the application used to display music status.",
+    "mediaClientIdDesc": "Client ID of the application used to display music status. Leave empty to use the built-in one.",
     "ideClientId": "IDE App Client ID",
-    "ideClientIdDesc": "Client ID of the application used to display IDE activity.",
+    "ideClientIdDesc": "Client ID of the application used to display IDE activity. Leave empty to use the built-in one.",
     "scheduleWatcher": "Scheduled profiles",
-    "scheduleWatcherDesc": "Automatically switch presence profiles on a time-based schedule."
+    "scheduleWatcherDesc": "Automatically switch presence profiles on a time-based schedule.",
+    "theme": "Theme",
+    "themeSystem": "Match system",
+    "themeLight": "Light",
+    "themeDark": "Dark",
+    "language": "Language",
+    "miniPopup": "Mini window",
+    "miniPopupDesc": "Show a small always-on-top window with the timer while games run."
   },
   "schedules": {
     "title": "Scheduled Profiles",
@@ -203,13 +229,25 @@
     "enabled": "Enabled",
     "profile": "Profile",
     "selectProfile": "Select profile",
-    "sun": "Sun", "mon": "Mon", "tue": "Tue", "wed": "Wed",
-    "thu": "Thu", "fri": "Fri", "sat": "Sat",
+    "sun": "Sun",
+    "mon": "Mon",
+    "tue": "Tue",
+    "wed": "Wed",
+    "thu": "Thu",
+    "fri": "Fri",
+    "sat": "Sat",
     "activeNow": "Active now",
     "saved": "Profile saved",
     "deleted": "Deleted",
     "addProfileTitle": "Add Profile",
-    "editProfileTitle": "Edit Profile"
+    "editProfileTitle": "Edit Profile",
+    "profiles": "Profiles",
+    "schedules": "Schedules",
+    "editItem": "Edit {{name}}",
+    "deleteItem": "Delete {{name}}",
+    "toggle": "Use {{name}}",
+    "off": "Schedules are turned off, so none of these will run.",
+    "turnOn": "Turn on"
   },
   "customPresence": {
     "title": "Custom Rich Presence",
@@ -247,10 +285,6 @@
       "title": "Refreshed",
       "description": "Loaded {{count}} games."
     },
-    "loadedFromCache": {
-      "title": "Loaded from cache",
-      "description": "Loaded {{count}} games from cache."
-    },
     "error": {
       "title": "Error",
       "fetchFailed": "Failed to fetch games: {{error}}"
@@ -268,7 +302,8 @@
     },
     "gameStopped": {
       "title": "Game stopped",
-      "description": "{{name}} has been stopped."
+      "description": "{{name}} has been stopped.",
+      "withTime": "{{name}} ran for {{time}}."
     },
     "failedToStopGame": {
       "title": "Failed to stop game"
@@ -309,6 +344,16 @@
     "updateCheckFailed": {
       "title": "Update check failed",
       "description": "Could not check for updates: {{error}}"
+    },
+    "allStopped": {
+      "title": "All games stopped"
+    },
+    "idleStopped": {
+      "title": "Games stopped while you were away"
+    },
+    "discordClosed": {
+      "title": "Discord isn't running",
+      "description": "Your status will show up once you open it."
     }
   },
   "theme": {
@@ -324,5 +369,118 @@
     "title": "Running Games",
     "stopAll": "Stop All Games",
     "noGames": "No games running"
+  },
+  "timer": {
+    "left": "{{time}} left",
+    "extend": "Add 15 minutes",
+    "keep": "Keep running until I stop it",
+    "untilStopped": "Runs until you stop it"
+  },
+  "filters": {
+    "label": "Filter games",
+    "all": "All",
+    "running": "Running",
+    "favorites": "Favorites",
+    "custom": "Custom",
+    "steam": "Steam only"
+  },
+  "sort": {
+    "default": "Default order",
+    "name": "Name (A–Z)",
+    "mostPlayed": "Most played"
+  },
+  "lineups": {
+    "title": "Lineups",
+    "launch": "Start lineup {{name}}",
+    "delete": "Delete lineup {{name}}",
+    "saveRunning": "Save running games",
+    "saveDesc": "Start these together next time: {{games}}.",
+    "namePlaceholder": "Name, e.g. Friday night",
+    "save": "Save lineup",
+    "saved": "Lineup saved",
+    "deleted": "Lineup deleted",
+    "undo": "Undo",
+    "launched_one": "Started {{count}} game",
+    "launched_other": "Started {{count}} games",
+    "alreadyRunning": "Everything in this lineup is already running",
+    "missing": "None of these games are in the list any more"
+  },
+  "palette": {
+    "title": "Command palette",
+    "placeholder": "Search games and actions",
+    "empty": "No matches. Try another name.",
+    "footer": "↑↓ to move · Enter to choose · Esc to close",
+    "games": "Games",
+    "running": "Running",
+    "recent": "Recent",
+    "actions": "Actions",
+    "goTo": "Go to {{page}}"
+  },
+  "activity": {
+    "description": "Your simulated sessions, stored only on this PC.",
+    "total": "Total time",
+    "streak": "Current streak",
+    "sessions": "Sessions",
+    "games": "Different games",
+    "days_one": "{{count}} day",
+    "days_other": "{{count}} days",
+    "lastDays": "Last {{count}} days",
+    "busiest": "Busiest day: {{time}}",
+    "topGames": "Top games",
+    "milestones": "Milestones ({{done}} of {{total}})",
+    "clear": "Clear history",
+    "clearTitle": "Clear all history?",
+    "clearDesc": "This deletes your session times, streaks and milestones. It can't be undone.",
+    "cleared": "History cleared",
+    "emptyTitle": "No sessions yet",
+    "emptyDesc": "Run a game and your playtime, streaks and milestones will show up here.",
+    "browse": "Browse games"
+  },
+  "milestones": {
+    "first": {
+      "name": "First run",
+      "desc": "Finish a session"
+    },
+    "explorer": {
+      "name": "Explorer",
+      "desc": "Run 10 different games"
+    },
+    "collector": {
+      "name": "Collector",
+      "desc": "Run 50 different games"
+    },
+    "regular": {
+      "name": "Regular",
+      "desc": "3-day streak"
+    },
+    "devoted": {
+      "name": "Devoted",
+      "desc": "7-day streak"
+    },
+    "marathon": {
+      "name": "Marathon",
+      "desc": "4-hour session"
+    },
+    "tenHours": {
+      "name": "Warmed up",
+      "desc": "10 hours in total"
+    },
+    "hundredHours": {
+      "name": "Centurion",
+      "desc": "100 hours in total"
+    }
+  },
+  "steam": {
+    "title": "Run through your Steam library?",
+    "body": "{{name}} is only detected through Steam. If it isn't installed, Disactivity adds a temporary entry to Steam's library files and removes it when you quit.",
+    "restart": "After a new entry is added, restart Discord once so it can see it.",
+    "confirm": "Allow and run",
+    "restartTitle": "Restart Discord once",
+    "restartDesc": "{{name}} was added to your Steam library. Discord will detect it after a restart."
+  },
+  "popup": {
+    "title": "Now running",
+    "more": "+{{count}} more",
+    "minimize": "Minimize"
   }
 }

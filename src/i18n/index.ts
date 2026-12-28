@@ -22,7 +22,8 @@ function ensureSpanishBundle(): Promise<void> {
   });
 }
 
-i18n
+/** Settles once the detected language is loaded; render after this. */
+export const i18nReady = i18n
   .use(LanguageDetector)
   .use(initReactI18next)
   .init({
@@ -33,16 +34,15 @@ i18n
       escapeValue: false, // React already escapes values
     },
     detection: {
-      order: ['navigator', 'htmlTag', 'localStorage'],
+      order: ['localStorage', 'navigator', 'htmlTag'],
       caches: ['localStorage'],
     },
   })
   .then(() => {
-    const raw = (i18n.resolvedLanguage ?? i18n.language ?? '').toLowerCase();
+    // Not `resolvedLanguage`: until the bundle is loaded that reports the fallback
+    const raw = (i18n.language ?? '').toLowerCase();
     if (raw.startsWith('es')) {
-      return ensureSpanishBundle().then(() => {
-        i18n.changeLanguage('es-ES');
-      });
+      return setLanguage('es-ES');
     }
     // Warm secondary locale in idle time so switching is instant
     if (typeof requestIdleCallback === 'function') {
@@ -62,6 +62,12 @@ i18n.on('languageChanged', (lng) => {
     void ensureSpanishBundle();
   }
 });
+
+/** Load the bundle first so the UI never flashes the fallback language. */
+export async function setLanguage(lng: string): Promise<void> {
+  if (lng.startsWith('es')) await ensureSpanishBundle();
+  await i18n.changeLanguage(lng);
+}
 
 export default i18n;
 

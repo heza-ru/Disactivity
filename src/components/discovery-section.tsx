@@ -1,5 +1,6 @@
 import { useRef } from "react"
-import { ChevronLeft, ChevronRight, Play, Star } from "lucide-react"
+import { useTranslation } from "react-i18next"
+import { ChevronLeft, ChevronRight, Play, Square, Star } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import type { Game } from "@/components/game-card"
 import type { EnrichedDiscoveryGame } from "@/types/discovery"
@@ -12,10 +13,12 @@ interface DiscoveryCardProps {
     discordGame?: Game
     isRunning: boolean
     onPlay: (game: Game) => void
+    onStop: (gameId: string) => void
     onOpenDetails: (game: EnrichedDiscoveryGame, linkedGame?: Game) => void
 }
 
-function DiscoveryCard({ game, discordGame, isRunning, onPlay, onOpenDetails }: DiscoveryCardProps) {
+function DiscoveryCard({ game, discordGame, isRunning, onPlay, onStop, onOpenDetails }: DiscoveryCardProps) {
+    const { t } = useTranslation()
     const rating = formatRawgRating(game.rating)
     const year = game.released ? game.released.slice(0, 4) : null
     const primaryGenre = game.genres[0] ?? null
@@ -24,7 +27,8 @@ function DiscoveryCard({ game, discordGame, isRunning, onPlay, onOpenDetails }: 
         <div
             onClick={() => onOpenDetails(game, discordGame)}
             onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
+                // Enter on the Run button inside must not open the details
+                if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                     e.preventDefault()
                     onOpenDetails(game, discordGame)
                 }
@@ -32,7 +36,7 @@ function DiscoveryCard({ game, discordGame, isRunning, onPlay, onOpenDetails }: 
             className="relative flex-shrink-0 w-40 rounded-2xl overflow-hidden bg-muted group border border-border/50 hover:border-border/90 transition-all duration-200 hover:scale-[1.02] hover:shadow-lg text-left"
             role="button"
             tabIndex={0}
-            aria-label={`View details for ${game.name}`}
+            aria-label={t("gameDetails.open", { name: game.name })}
         >
             {/* Cover image */}
             {game.background_image ? (
@@ -86,25 +90,26 @@ function DiscoveryCard({ game, discordGame, isRunning, onPlay, onOpenDetails }: 
                         type="button"
                         onClick={(e) => {
                             e.stopPropagation()
-                            onPlay(discordGame)
+                            if (isRunning) onStop(discordGame.id)
+                            else onPlay(discordGame)
                         }}
                         className={`mt-1 w-full flex items-center justify-center gap-1 text-[10px] font-semibold py-1 rounded transition-colors ${
                             isRunning
                                 ? "bg-green-500/80 text-white"
                                 : "bg-white/15 hover:bg-white/25 text-white"
                         }`}
-                        aria-label={`Play ${game.name}`}
+                        aria-label={`${t(isRunning ? "actions.stop" : "actions.run")} ${game.name}`}
                     >
-                        <Play className="h-2.5 w-2.5 fill-current" />
-                        {isRunning ? "Running" : "Play"}
+                        {isRunning ? <Square className="h-2.5 w-2.5 fill-current" /> : <Play className="h-2.5 w-2.5 fill-current" />}
+                        {t(isRunning ? "actions.stop" : "actions.run")}
                     </button>
                 )}
             </div>
 
             {/* "In Library" badge when matched */}
             {discordGame && !isRunning && (
-                <div className="absolute top-2 right-2 bg-black/50 backdrop-blur-sm text-[9px] text-white/80 px-1.5 py-0.5 rounded-full border border-white/10">
-                    In Library
+                <div className="absolute top-2 right-2 bg-black/50 text-[9px] text-white/80 px-1.5 py-0.5 rounded-full border border-white/10">
+                    {t("discovery.inLibrary")}
                 </div>
             )}
         </div>
@@ -120,6 +125,7 @@ interface DiscoverySectionProps {
     gamesById: Map<string, Game>
     runningGames: Set<string>
     onStartGame: (game: Game) => void
+    onStopGame: (gameId: string) => void
     onOpenDetails: (game: EnrichedDiscoveryGame, linkedGame?: Game) => void
 }
 
@@ -130,6 +136,7 @@ export function DiscoverySection({
     gamesById,
     runningGames,
     onStartGame,
+    onStopGame,
     onOpenDetails,
 }: DiscoverySectionProps) {
     const scrollRef = useRef<HTMLDivElement>(null)
@@ -181,6 +188,7 @@ export function DiscoverySection({
                         discordGame={dg.discordGameId ? gamesById.get(dg.discordGameId) : undefined}
                         isRunning={!!dg.discordGameId && runningGames.has(dg.discordGameId)}
                         onPlay={onStartGame}
+                        onStop={onStopGame}
                         onOpenDetails={onOpenDetails}
                     />
                 ))}
@@ -196,10 +204,12 @@ interface HeroBannerProps {
     discordGame?: Game
     isRunning: boolean
     onPlay: (game: Game) => void
+    onStop: (gameId: string) => void
     onOpenDetails: (game: EnrichedDiscoveryGame, linkedGame?: Game) => void
 }
 
-export function HeroBanner({ game, discordGame, isRunning, onPlay, onOpenDetails }: HeroBannerProps) {
+export function HeroBanner({ game, discordGame, isRunning, onPlay, onStop, onOpenDetails }: HeroBannerProps) {
+    const { t } = useTranslation()
     const rating = formatRawgRating(game.rating)
     const year = game.released ? game.released.slice(0, 4) : null
 
@@ -207,7 +217,8 @@ export function HeroBanner({ game, discordGame, isRunning, onPlay, onOpenDetails
         <div
             onClick={() => onOpenDetails(game, discordGame)}
             onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
+                // Enter on the Run button inside must not open the details
+                if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                     e.preventDefault()
                     onOpenDetails(game, discordGame)
                 }
@@ -215,7 +226,7 @@ export function HeroBanner({ game, discordGame, isRunning, onPlay, onOpenDetails
             className="relative w-full h-44 rounded-2xl overflow-hidden mb-6 group text-left border border-border/50 hover:border-border/90 transition-colors"
             role="button"
             tabIndex={0}
-            aria-label={`View details for ${game.name}`}
+            aria-label={t("gameDetails.open", { name: game.name })}
         >
             {/* Background */}
             {game.background_image ? (
@@ -273,12 +284,13 @@ export function HeroBanner({ game, discordGame, isRunning, onPlay, onOpenDetails
                         className="ml-4 shrink-0 gap-1.5 shadow-lg"
                         onClick={(e) => {
                             e.stopPropagation()
-                            onPlay(discordGame)
+                            if (isRunning) onStop(discordGame.id)
+                            else onPlay(discordGame)
                         }}
-                        aria-label={`Play ${game.name}`}
+                        aria-label={`${t(isRunning ? "actions.stop" : "actions.run")} ${game.name}`}
                     >
-                        <Play className="h-3.5 w-3.5 fill-current" />
-                        {isRunning ? "Running" : "Play Now"}
+                        {isRunning ? <Square className="h-3.5 w-3.5 fill-current" /> : <Play className="h-3.5 w-3.5 fill-current" />}
+                        {t(isRunning ? "actions.stop" : "actions.run")}
                     </Button>
                 )}
             </div>

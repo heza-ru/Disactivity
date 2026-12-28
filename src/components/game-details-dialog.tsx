@@ -9,7 +9,9 @@ import {
 } from "@/components/ui/dialog"
 import { Badge } from "@/components/ui/badge"
 import { Separator } from "@/components/ui/separator"
-import { Loader2, Star, Calendar, Monitor, Tag, Building2, Wrench } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { getWindowsExecutables } from "@/lib/run-target"
+import { Loader2, Play, Square, Star, Calendar, Monitor, Tag, Building2, Wrench } from "lucide-react"
 import type { Game } from "@/components/game-card"
 import type { EnrichedDiscoveryGame, GameMetadata } from "@/types/discovery"
 import { releaseYear, formatIgdbRating, formatReleaseDate } from "@/lib/game-metadata"
@@ -20,9 +22,12 @@ interface GameDetailsDialogProps {
     discoveryGame?: EnrichedDiscoveryGame | null
     open: boolean
     onOpenChange: (open: boolean) => void
+    isRunning?: boolean
+    onStart?: (game: Game) => void
+    onStop?: (gameId: string) => void
 }
 
-export function GameDetailsDialog({ game, discoveryGame = null, open, onOpenChange }: GameDetailsDialogProps) {
+export function GameDetailsDialog({ game, discoveryGame = null, open, onOpenChange, isRunning = false, onStart, onStop }: GameDetailsDialogProps) {
     const { t } = useTranslation()
     const [metadata, setMetadata] = useState<GameMetadata | null>(null)
     const [loadingMeta, setLoadingMeta] = useState(false)
@@ -33,16 +38,22 @@ export function GameDetailsDialog({ game, discoveryGame = null, open, onOpenChan
             setMetadata(null)
             return
         }
+        let stale = false
+        setMetadata(null)
         setLoadingMeta(true)
         invoke<GameMetadata | null>("fetch_igdb_metadata", { gameName: displayName })
-            .then((m) => setMetadata(m))
-            .catch(() => setMetadata(null))
-            .finally(() => setLoadingMeta(false))
+            .catch(() => null)
+            .then((m) => {
+                if (stale) return
+                setMetadata(m)
+                setLoadingMeta(false)
+            })
+        return () => { stale = true }
     }, [open, displayName])
 
     if (!game && !discoveryGame) return null
 
-    const win32Exes = (game?.executables ?? []).filter((e) => e.os === "win32" && !e.name.startsWith(">"))
+    const win32Exes = game ? getWindowsExecutables(game) : []
     const otherExes = (game?.executables ?? []).filter((e) => e.os !== "win32" || e.name.startsWith(">"))
 
     const year = releaseYear(metadata?.release_date ?? null)
@@ -121,7 +132,21 @@ export function GameDetailsDialog({ game, discoveryGame = null, open, onOpenChan
                     </div>
                 </DialogHeader>
 
-                <div className="space-y-4">
+                {game && onStart && onStop && (
+                    <Button
+                        variant={isRunning ? "destructive" : "default"}
+                        onClick={() => {
+                            onOpenChange(false)
+                            if (isRunning) onStop(game.id)
+                            else onStart(game)
+                        }}
+                    >
+                        {isRunning ? <Square className="h-4 w-4 mr-1.5" /> : <Play className="h-4 w-4 mr-1.5" />}
+                        {isRunning ? t("actions.stop") : t("actions.run")}
+                    </Button>
+                )}
+
+                <div className="space-y-4 max-h-[55vh] overflow-y-auto">
                     {/* IGDB Genres */}
                     {metadata?.genres && metadata.genres.length > 0 && (
                         <div>
@@ -261,7 +286,7 @@ export function GameDetailsDialog({ game, discoveryGame = null, open, onOpenChan
 
                     {/* No executables fallback */}
                     {game && !game.executables?.length && (
-                        <p className="text-sm text-muted-foreground">{t("gameDetails.noExecutables")}</p>
+                        <p className="text-sm text-muted-foreground">{t(game.steam_app_id ? "gameCard.steamOnly" : "gameDetails.noExecutables")}</p>
                     )}
                 </div>
             </DialogContent>

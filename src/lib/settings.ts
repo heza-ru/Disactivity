@@ -8,6 +8,10 @@ export interface AppSettings {
     scheduleEnabled: boolean
     mediaEnabled: boolean
     ideEnabled: boolean
+    /** Always-on-top mini window while games run */
+    miniPopup: boolean
+    /** The user agreed to temporary entries in Steam's library files */
+    steamConsent: boolean
 }
 
 const SETTINGS_KEY = "disactivity_settings"
@@ -22,6 +26,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     scheduleEnabled: false,
     mediaEnabled: false,
     ideEnabled: false,
+    miniPopup: true,
+    steamConsent: false,
 }
 
 export function loadSettings(): AppSettings {

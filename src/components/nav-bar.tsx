@@ -1,15 +1,16 @@
-import { Home, Settings, Info, Smartphone } from "lucide-react"
+import { BarChart3, Home, Settings, Info, Smartphone } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
-export type AppPage = "home" | "settings" | "about" | "remote"
+export type AppPage = "home" | "activity" | "settings" | "about" | "remote"
 
 interface NavBarProps {
     currentPage: AppPage
     onNavigate: (page: AppPage) => void
 }
 
-const TABS: { id: AppPage; icon: React.FC<{ className?: string }>; labelKey: string }[] = [
+export const TABS: { id: AppPage; icon: React.FC<{ className?: string }>; labelKey: string }[] = [
     { id: "home", icon: Home, labelKey: "nav.home" },
+    { id: "activity", icon: BarChart3, labelKey: "nav.activity" },
     { id: "settings", icon: Settings, labelKey: "nav.settings" },
     { id: "remote", icon: Smartphone, labelKey: "nav.remote" },
     { id: "about", icon: Info, labelKey: "nav.about" },
@@ -22,7 +23,7 @@ export function NavBar({ currentPage, onNavigate }: NavBarProps) {
 
     return (
         <nav
-            className="fixed top-10 left-0 right-0 z-40 flex items-stretch justify-center h-10 bg-background/80 backdrop-blur-xl border-b border-border/50 select-none"
+            className="fixed top-10 left-0 right-0 z-40 flex items-stretch justify-center h-10 bg-background/80 border-b border-border/50 select-none"
             role="tablist"
             aria-label="Application navigation"
         >

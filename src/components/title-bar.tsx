@@ -10,6 +10,7 @@ import {
     RotateCw,
     Loader2,
     Activity,
+    Search,
     StopCircle, SquareActivity
 } from "lucide-react"
 
@@ -21,6 +22,7 @@ import { toast } from "sonner"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { getGameIconUrl, DEFAULT_GAME_ICON } from "@/lib/game-assets"
 import { formatElapsedTime } from "@/lib/format-time"
+import { useNow } from "@/lib/use-now"
 import {
     DropdownMenu,
     DropdownMenuContent,
@@ -30,34 +32,56 @@ import {
     DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import type { Game } from "@/components/game-card"
-import type { AppSettings } from "@/lib/settings"
+import { isDarkTheme, type ThemeMode } from "@/lib/theme"
 
-type UpdateState = "idle" | "checking" | "available" | "downloading" | "ready" | "error"
+type UpdateState = "idle" | "available" | "downloading" | "ready" | "error"
 
 interface RunningGameInfo {
     game: Game
     isLoading: boolean
     startTime: number
+    /** null = runs until stopped */
+    stopAt: number | null
 }
 
 interface TitleBarProps {
     runningGames?: Map<string, RunningGameInfo>
     onStopGame?: (gameId: string) => void
-    settings?: AppSettings
-    autoStopMinutes?: number
-    /** Monotonic app clock, updated while games run; used for elapsed UIs. */
-    uiNow: number
+    onStopAll?: () => void
+    onOpenPalette?: () => void
+    themeMode: ThemeMode
+    onThemeChange: (mode: ThemeMode) => void
+}
+
+/** Ticks only while the menu is open. */
+function SessionTime({ startTime, stopAt }: { startTime: number; stopAt: number | null }) {
+    const elapsed = Math.max(0, useNow() - startTime)
+    const limit = stopAt != null ? stopAt - startTime : null
+    return (
+        <>
+            <p className="text-xs tabular-nums">
+                <span className="text-green-500 font-medium">{formatElapsedTime(elapsed)}</span>
+                {limit != null && <span className="text-muted-foreground"> / {formatElapsedTime(limit)}</span>}
+            </p>
+            {limit != null && (
+                <div className="mt-1 h-1 rounded-full bg-muted/50 overflow-hidden">
+                    <div className="h-full origin-left rounded-full bg-primary" style={{ transform: `scaleX(${Math.min(1, elapsed / limit)})` }} />
+                </div>
+            )}
+        </>
+    )
 }
 
 export function TitleBar({
     runningGames = new Map(),
     onStopGame,
-    settings,
-    autoStopMinutes = 15,
-    uiNow,
+    onStopAll,
+    onOpenPalette,
+    themeMode,
+    onThemeChange,
 }: TitleBarProps) {
     const { t } = useTranslation()
-    const [isDark, setIsDark] = useState(false)
+    const isDark = isDarkTheme(themeMode)
 
     const [updateState, setUpdateState] = useState<UpdateState>("idle")
     const [updateVersion, setUpdateVersion] = useState<string>("")
@@ -87,23 +111,14 @@ export function TitleBar({
     }
 
     useEffect(() => {
-        const darkModePreference = window.matchMedia("(prefers-color-scheme: dark)").matches
-        setIsDark(darkModePreference)
-        if (darkModePreference) {
-            document.documentElement.classList.add("dark")
-        }
-
         checkForUpdates().catch(console.error)
     }, [])
 
     const toggleTheme = () => {
-        setIsDark(!isDark)
-        document.documentElement.classList.toggle("dark")
+        onThemeChange(isDark ? "light" : "dark")
     }
 
     const checkForUpdates = async () => {
-        setUpdateState("checking")
-
         try {
             const update = await check()
 
@@ -198,8 +213,6 @@ export function TitleBar({
 
     const getUpdateButtonContent = () => {
         switch (updateState) {
-            case "checking":
-                return <Loader2 className="h-5 w-5 animate-spin" />
             case "available":
                 return <ArrowDownToLine className="h-5 w-5 text-green-400" />
             case "downloading":
@@ -222,8 +235,6 @@ export function TitleBar({
 
     const getUpdateTooltip = () => {
         switch (updateState) {
-            case "checking":
-                return t("toast.updateAvailable.title")
             case "available":
                 return t("updater.tooltip")
             case "downloading":
@@ -240,12 +251,11 @@ export function TitleBar({
     const showUpdateButton = updateState !== "idle"
     const runningGamesArray = Array.from(runningGames.values())
     const runningCount = runningGamesArray.length
-    const timerLabel = `${String(autoStopMinutes).padStart(2, "0")}:00`
 
     return (
         <header
             data-tauri-drag-region
-            className="fixed top-0 left-0 right-0 z-50 flex items-center justify-between h-10 px-4 bg-background/80 backdrop-blur-xl border-b border-border/50 select-none max-sm:px-2"
+            className="fixed top-0 left-0 right-0 z-50 flex items-center justify-between h-10 px-4 bg-background/80 border-b border-border/50 select-none max-sm:px-2"
         >
             {/* Title */}
             <div className="flex items-center gap-2 flex-1 min-w-0" data-tauri-drag-region>
@@ -263,12 +273,23 @@ export function TitleBar({
                 className="flex items-center gap-2 relative z-10 max-sm:gap-1"
                 style={{WebkitAppRegion: 'no-drag'} as React.CSSProperties}
             >
+                <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={onOpenPalette}
+                    className="h-8 gap-2 px-2 text-xs text-muted-foreground"
+                    aria-label={t("palette.title")}
+                >
+                    <Search className="h-3.5 w-3.5" />
+                    <kbd className="font-sans">Ctrl K</kbd>
+                </Button>
+
                 {/* Running Games Task Manager */}
                 {runningCount > 0 && (
                     <DropdownMenu>
                         <DropdownMenuTrigger asChild>
-                            <Button variant="secondary" size="sm" className="h-8 gap-1.5 px-2 max-sm:h-7 max-sm:px-1.5">
-                                <SquareActivity className="h-4 w-4 text-green-500 animate-pulse" />
+                            <Button variant="secondary" size="sm" className="h-8 gap-1.5 px-2 max-sm:h-7 max-sm:px-1.5" aria-label={`${t("taskManager.title")}: ${runningCount}`}>
+                                <SquareActivity className="h-4 w-4 text-green-500" />
                                 <span className="text-xs font-medium">{runningCount}</span>
                             </Button>
                         </DropdownMenuTrigger>
@@ -278,12 +299,7 @@ export function TitleBar({
                                 {t("taskManager.title")}
                             </DropdownMenuLabel>
                             <DropdownMenuSeparator />
-                            {runningGamesArray.map(({ game, isLoading, startTime }) => {
-                                const elapsed = uiNow - startTime
-                                const autoStopMs = autoStopMinutes * 60 * 1000
-                                const autoStopEnabled = settings?.autoStopEnabled ?? true
-                                const progress = Math.min((elapsed / autoStopMs) * 100, 100)
-                                return (
+                            {runningGamesArray.map(({ game, isLoading, startTime, stopAt }) => (
                                 <DropdownMenuItem
                                     key={game.id}
                                     className="flex items-center gap-3 p-2 cursor-default"
@@ -301,22 +317,7 @@ export function TitleBar({
                                     />
                                     <div className="flex-1 min-w-0">
                                         <p className="text-sm font-medium truncate">{game.name}</p>
-                                        <div className="flex items-center gap-1.5">
-                                            <span className="text-xs text-green-500 font-medium">{formatElapsedTime(elapsed)}</span>
-                                            {autoStopEnabled && (
-                                                <span className="text-[10px] text-muted-foreground">/ {timerLabel}</span>
-                                            )}
-                                        </div>
-                                        {autoStopEnabled && (
-                                            <div className="mt-1 h-1 rounded-full bg-muted/50 overflow-hidden">
-                                                <div
-                                                    className={`h-full rounded-full transition-all duration-1000 ease-linear ${
-                                                        progress >= 100 ? "bg-green-500" : "bg-primary"
-                                                    }`}
-                                                    style={{ width: `${progress}%` }}
-                                                />
-                                            </div>
-                                        )}
+                                        <SessionTime startTime={startTime} stopAt={stopAt} />
                                     </div>
                                     <Button
                                         variant="ghost"
@@ -324,6 +325,7 @@ export function TitleBar({
                                         className="h-7 w-7 shrink-0 text-destructive hover:text-destructive hover:bg-destructive/10"
                                         onClick={() => onStopGame?.(game.id)}
                                         disabled={isLoading}
+                                        aria-label={`${t("actions.stop")} ${game.name}`}
                                     >
                                         {isLoading ? (
                                             <Loader2 className="h-4 w-4 animate-spin" />
@@ -332,16 +334,13 @@ export function TitleBar({
                                         )}
                                     </Button>
                                 </DropdownMenuItem>
-                                )
-                            })}
+                            ))}
                             {runningCount > 1 && (
                                 <>
                                     <DropdownMenuSeparator />
                                     <DropdownMenuItem
                                         className="text-destructive focus:text-destructive cursor-pointer"
-                                        onClick={() => {
-                                            runningGamesArray.forEach(({ game }) => onStopGame?.(game.id))
-                                        }}
+                                        onClick={() => onStopAll?.()}
                                     >
                                         <StopCircle className="h-4 w-4 mr-2" />
                                         {t("taskManager.stopAll")}
@@ -360,7 +359,8 @@ export function TitleBar({
                                 size="icon"
                                 onClick={handleUpdateButtonClick}
                                 className="h-8 w-8"
-                                disabled={updateState === "checking" || updateState === "downloading"}
+                                disabled={updateState === "downloading"}
+                                aria-label={getUpdateTooltip()}
                             >
                                 {getUpdateButtonContent()}
                             </Button>
@@ -371,7 +371,7 @@ export function TitleBar({
                     </Tooltip>
                 )}
 
-                <Button variant="secondary" size="icon" onClick={toggleTheme} className="h-8 w-8">
+                <Button variant="secondary" size="icon" onClick={toggleTheme} className="h-8 w-8" aria-label={isDark ? t("theme.toggleLight") : t("theme.toggleDark")}>
                     {isDark ? <Sun className="h-5 w-5"/> : <Moon className="h-5 w-5"/>}
                 </Button>
 

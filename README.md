@@ -18,7 +18,7 @@ Disactivity helps you show "Playing" status in social apps by running detectable
 [![Bun](https://img.shields.io/badge/Bun-1.x-000000?logo=bun&logoColor=white&style=for-the-badge)](https://bun.sh/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-7c3aed?style=for-the-badge)](https://github.com/heza-ru/disactivity/releases)
 
-`v0.1.0-1` · *Version in this repository ([`package.json`](package.json) / [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json)). **MSI/NSIS** bundles require a **numeric-only** prerelease (e.g. `0.1.0-1`, not `0.1.0-alpha`). **GitHub Releases** for this fork are the source of truth for installable builds here.*
+`0.2.0` · *Version in this repository ([`package.json`](package.json) / [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json)). **MSI/NSIS** bundles require a **numeric-only** prerelease (e.g. `0.1.0-1`, not `0.1.0-alpha`). **GitHub Releases** for this fork are the source of truth for installable builds here.*
 
 <img src="https://readme-typing-svg.demolab.com?font=Inter&size=20&duration=2500&pause=900&center=true&vCenter=true&width=820&lines=Lightweight+desktop+activity+simulator;Fast+startup+and+large-library+friendly;Independent+fork+with+its+own+release+channel" alt="Typing intro animation" />
 
@@ -108,8 +108,13 @@ If you need exact parity with the original app, use the [parent repository](http
 - **Recently played** quick strip; **import/export** favorites (JSON)
 - **Game details** (aliases, executables, rich metadata when configured)
 
+- **Command palette** (`Ctrl+K`), filters, sorting and "Surprise me"
+- **Lineups**: save a set of running games and start them together
+- **Activity page**: playtime, streaks, top games and milestones, stored only on your PC
+
 **Simulation**
 
+- **Steam library mode** for titles Discord only detects through Steam (see [How it works](#how-it-works))
 - Multiple games at once, per-game timers and **title-bar** “running games” control
 - Optional **executable** choice when a title exposes more than one Win32 binary
 - **Auto-stop** after a configurable duration; **idle**-based auto-stop (when enabled)
@@ -194,6 +199,8 @@ For production builds and full setup details, see [Developers](#developers).
 2. You **Run** a game: a small placeholder process (`slave.exe` on Windows) is spawned so monitoring software can **detect the right executable name** — no full game install required.
 3. You **Stop** manually, via auto-stop, or from global controls; temp artifacts are cleaned up.
 4. Optional: **tray** minimize, **updater** checks, **remote** and **metadata** when you configure API keys (see in-app **Settings**).
+
+**Steam library mode (Windows).** About half of the catalogue has no executable name and is only detected inside a Steam library. For an installed game, Disactivity runs its helper from a reserved `_disactivity` subfolder and leaves the game's files alone. For a game that isn't installed, it adds a temporary manifest and library entry, which it removes when you quit (or at the next launch after a crash). It asks before doing this the first time, and Discord needs one restart to see a new entry.
 
 *Technical details (cache TTL, process lifecycle, etc.) are implementation details — read the code and in-app help for the exact build you run.*
 

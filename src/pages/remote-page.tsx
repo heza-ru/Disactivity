@@ -1,8 +1,11 @@
-import { useState, useEffect, useRef, useCallback } from "react"
+import { useState, useEffect, useCallback } from "react"
 import { useTranslation } from "react-i18next"
 import { invoke } from "@tauri-apps/api/core"
+import { listen } from "@tauri-apps/api/event"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { NumberInput } from "@/components/number-input"
+import type { RunningSession } from "@/types/sessions"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { toast } from "sonner"
 import {
@@ -16,11 +19,12 @@ interface RemoteServerInfo {
     port: number
     addresses: string[]
     pin_required: boolean
+    pin: string | null
     running: boolean
 }
 
 interface RemoteStatus {
-    running_game_ids: string[]
+    sessions: RunningSession[]
     custom_presence_active: boolean
     schedule_active: boolean
     now_playing: NowPlaying | null
@@ -34,7 +38,7 @@ export function RemotePage() {
     const [pin, setPin] = useState("")
     const [port, setPort] = useState(7523)
     const [loading, setLoading] = useState(false)
-    const [copied, setCopied] = useState(false)
+    const [copied, setCopied] = useState<string | null>(null)
 
     useEffect(() => {
         invoke<RemoteServerInfo>("get_remote_server_info")
@@ -42,6 +46,7 @@ export function RemotePage() {
                 setServerInfo(info)
                 setEnabled(info.running)
                 setPort(info.port)
+                setPin(info.pin ?? "")
             })
             .catch(console.error)
     }, [])
@@ -66,13 +71,14 @@ export function RemotePage() {
 
     const copyAddress = async (addr: string) => {
         // `?pin=` works in the phone browser; custom `x-pin` headers cannot be set from a link tap
-        const hasPin = pin.trim().length > 0
-        const finalUrl = hasPin
-            ? `http://${addr}/?${new URLSearchParams({ pin: pin.trim() })}`
-            : `http://${addr}/`
-        await navigator.clipboard.writeText(finalUrl).catch(() => {})
-        setCopied(true)
-        setTimeout(() => setCopied(false), 2000)
+        const query = serverInfo?.pin ? `?${new URLSearchParams({ pin: serverInfo.pin })}` : ""
+        try {
+            await navigator.clipboard.writeText(`http://${addr}/${query}`)
+            setCopied(addr)
+            setTimeout(() => setCopied(null), 2000)
+        } catch (err) {
+            toast.error(`${err}`)
+        }
     }
 
     return (
@@ -87,7 +93,7 @@ export function RemotePage() {
                 </div>
 
                 {/* Server toggle */}
-                <section className="rounded-2xl border border-border/60 bg-card/60 backdrop-blur-sm p-4 space-y-4 shadow-sm">
+                <section className="rounded-2xl border border-border/60 bg-card/60 p-4 space-y-4 shadow-sm">
                     <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2">
                             {enabled
@@ -105,11 +111,11 @@ export function RemotePage() {
 
                     <div className="grid grid-cols-2 gap-3">
                         <div>
-                            <label className="text-xs text-muted-foreground">{t("remote.port")}</label>
-                            <Input
-                                type="number"
+                            <label htmlFor="remote-port" className="text-xs text-muted-foreground">{t("remote.port")}</label>
+                            <NumberInput
+                                id="remote-port"
                                 value={port}
-                                onChange={(e) => setPort(+e.target.value)}
+                                onCommit={setPort}
                                 disabled={enabled}
                                 className="h-9 text-xs mt-1 rounded-2xl"
                                 min={1024}
@@ -117,8 +123,9 @@ export function RemotePage() {
                             />
                         </div>
                         <div>
-                            <label className="text-xs text-muted-foreground">{t("remote.pin")}</label>
+                            <label htmlFor="remote-pin" className="text-xs text-muted-foreground">{t("remote.pin")}</label>
                             <Input
+                                id="remote-pin"
                                 type="password"
                                 placeholder={t("remote.pinPlaceholder")}
                                 value={pin}
@@ -129,11 +136,12 @@ export function RemotePage() {
                             />
                         </div>
                     </div>
+                    {!pin.trim() && <p className="text-xs text-muted-foreground">{t("remote.noPin")}</p>}
                 </section>
 
                 {/* Connection addresses */}
                 {enabled && serverInfo && serverInfo.addresses.length > 0 && (
-                    <section className="rounded-2xl border border-border/60 bg-card/60 backdrop-blur-sm p-4 space-y-3 shadow-sm">
+                    <section className="rounded-2xl border border-border/60 bg-card/60 p-4 space-y-3 shadow-sm">
                         <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                             {t("remote.connectFrom")}
                         </p>
@@ -145,8 +153,9 @@ export function RemotePage() {
                                     size="icon"
                                     className="h-8 w-8 shrink-0"
                                     onClick={() => copyAddress(addr)}
+                                    aria-label={`${t("remote.copy")} http://${addr}`}
                                 >
-                                    {copied ? <CheckCircle2 className="h-3.5 w-3.5 text-green-500" /> : <Copy className="h-3.5 w-3.5" />}
+                                    {copied === addr ? <CheckCircle2 className="h-3.5 w-3.5 text-green-500" /> : <Copy className="h-3.5 w-3.5" />}
                                 </Button>
                             </div>
                         ))}
@@ -154,106 +163,54 @@ export function RemotePage() {
                     </section>
                 )}
 
-                {/* Live preview (desktop only — on mobile this would be the full controller) */}
-                {enabled && <RemoteControlPanel serverInfo={serverInfo} pin={pin} />}
+                {/* What the phone sees */}
+                {enabled && <RemoteControlPanel />}
             </main>
         </ScrollArea>
     )
 }
 
-// ─── Embedded controller (also served as a standalone web page by the server) ──
-
-function RemoteControlPanel({ serverInfo, pin }: { serverInfo: RemoteServerInfo | null; pin: string }) {
+// Asks the app directly; the web server is only for other devices.
+function RemoteControlPanel() {
     const { t } = useTranslation()
     const [status, setStatus] = useState<RemoteStatus | null>(null)
     const [profiles, setProfiles] = useState<PresenceProfile[]>([])
-    const wsRef = useRef<WebSocket | null>(null)
 
-    const baseUrl = serverInfo?.addresses[0] ? `http://${serverInfo.addresses[0]}` : null
-    const wsUrl = serverInfo?.addresses[0] ? `ws://${serverInfo.addresses[0]}` : null
-    const headers = pin ? { "x-pin": pin } : undefined
-
-    const fetchStatus = useCallback(async () => {
-        if (!baseUrl) return
-        try {
-            const res = await fetch(`${baseUrl}/api/status`, { headers })
-            if (res.ok) setStatus(await res.json())
-        } catch { /* ignore */ }
-    }, [baseUrl, headers])
-
-    const fetchProfiles = useCallback(async () => {
-        if (!baseUrl) return
-        try {
-            const res = await fetch(`${baseUrl}/api/profiles`, { headers })
-            if (res.ok) setProfiles(await res.json())
-        } catch { /* ignore */ }
-    }, [baseUrl, headers])
+    const refresh = useCallback(() => {
+        invoke<RemoteStatus>("get_remote_status").then(setStatus).catch(console.error)
+        invoke<PresenceProfile[]>("get_profiles").then(setProfiles).catch(console.error)
+    }, [])
 
     useEffect(() => {
-        fetchStatus()
-        fetchProfiles()
-    }, [fetchStatus, fetchProfiles])
+        refresh()
+        const unlisten = ["sessions-changed", "presence-changed"].map((event) => listen(event, refresh))
+        return () => unlisten.forEach((u) => u.then((fn) => fn()).catch(console.error))
+    }, [refresh])
 
-    useEffect(() => {
-        if (!wsUrl) return
-        const pinQ = pin.trim() ? `?pin=${encodeURIComponent(pin.trim())}` : ""
-        const ws = new WebSocket(`${wsUrl}/api/events${pinQ}`)
-        ws.onmessage = (e) => {
-            try {
-                const msg = JSON.parse(e.data)
-                if (msg.event === "status") setStatus(msg.data)
-            } catch { /* ignore */ }
-        }
-        wsRef.current = ws
-        return () => { ws.close(); wsRef.current = null }
-    }, [wsUrl, pin])
-
-    const stopGame = async (gameId: string) => {
-        if (!baseUrl) return
-        await fetch(`${baseUrl}/api/games/stop`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...headers },
-            body: JSON.stringify({ game_id: gameId }),
-        })
-        fetchStatus()
-    }
-
-    const activateProfile = async (profileId: string) => {
-        if (!baseUrl) return
-        await fetch(`${baseUrl}/api/profiles/activate`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...headers },
-            body: JSON.stringify({ profile_id: profileId }),
-        })
-        fetchStatus()
-    }
-
-    const clearPresence = async () => {
-        if (!baseUrl) return
-        await fetch(`${baseUrl}/api/presence`, { method: "DELETE", headers })
-        fetchStatus()
-    }
+    // The matching event refreshes the panel afterwards
+    const run = (command: string, args?: Record<string, unknown>) =>
+        invoke(command, args).catch((err) => toast.error(`${err}`))
 
     return (
-        <section className="rounded-2xl border border-border/60 bg-card/60 backdrop-blur-sm divide-y divide-border/60 shadow-sm">
+        <section className="rounded-2xl border border-border/60 bg-card/60 divide-y divide-border/60 shadow-sm">
             {/* Running games */}
             <div className="px-4 py-3">
                 <div className="flex items-center justify-between mb-2">
                     <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">{t("taskManager.title")}</p>
-                    <Button variant="ghost" size="icon" className="h-6 w-6" onClick={fetchStatus}>
+                    <Button variant="ghost" size="icon" className="h-7 w-7" onClick={refresh} aria-label={t("actions.refresh")}>
                         <RefreshCw className="h-3 w-3" />
                     </Button>
                 </div>
-                {!status?.running_game_ids.length
+                {!status?.sessions.length
                     ? <p className="text-xs text-muted-foreground">{t("taskManager.noGames")}</p>
                     : <div className="space-y-1.5">
-                        {status.running_game_ids.map((id) => (
-                            <div key={id} className="flex items-center justify-between rounded-2xl bg-muted/40 border border-border/50 px-3 py-2">
-                                <div className="flex items-center gap-2">
-                                    <span className="h-1.5 w-1.5 rounded-full bg-green-500 animate-pulse" />
-                                    <span className="text-xs font-mono truncate max-w-[180px]">{id}</span>
+                        {status.sessions.map((s) => (
+                            <div key={s.game_id} className="flex items-center justify-between rounded-2xl bg-muted/40 border border-border/50 px-3 py-2">
+                                <div className="flex min-w-0 items-center gap-2">
+                                    <span className="h-1.5 shrink-0 w-1.5 rounded-full bg-green-500" />
+                                    <span className="text-sm truncate">{s.name}</span>
                                 </div>
-                                <Button variant="ghost" size="icon" className="h-6 w-6 text-destructive" onClick={() => stopGame(id)}>
+                                <Button variant="ghost" size="icon" className="h-7 w-7 shrink-0 text-destructive" onClick={() => run("stop_game", { gameId: s.game_id })} aria-label={`${t("actions.stop")} ${s.name}`}>
                                     <Square className="h-3 w-3 fill-current" />
                                 </Button>
                             </div>
@@ -267,7 +224,7 @@ function RemoteControlPanel({ serverInfo, pin }: { serverInfo: RemoteServerInfo 
                 <div className="flex items-center justify-between mb-2">
                     <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">{t("schedules.title")}</p>
                     {status?.custom_presence_active && (
-                        <Button variant="ghost" size="sm" className="h-6 text-xs text-destructive" onClick={clearPresence}>
+                        <Button variant="ghost" size="sm" className="h-6 text-xs text-destructive" onClick={() => run("clear_custom_presence")}>
                             {t("customPresence.deactivate")}
                         </Button>
                     )}
@@ -280,7 +237,7 @@ function RemoteControlPanel({ serverInfo, pin }: { serverInfo: RemoteServerInfo 
                                 key={p.id}
                                 variant="outline"
                                 size="xs"
-                                onClick={() => activateProfile(p.id)}
+                                onClick={() => run("set_custom_presence", { clientId: p.client_id, details: p.details, stateText: p.state_text })}
                                 className="rounded-4xl bg-input/20 border-border/70 hover:bg-primary/10"
                             >
                                 <User className="h-3 w-3 mr-1 opacity-60" />

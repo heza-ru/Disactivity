@@ -1,7 +1,7 @@
-import { useState, useEffect, useRef } from "react"
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@/components/ui/button"
-import { Play, Square, Loader2, Star, ChevronDown, ExternalLink, Copy, Check, Trash2 } from "lucide-react"
+import { Play, Square, Loader2, Star, ChevronDown, ExternalLink, Copy, Check, Trash2, TimerReset, InfinityIcon } from "lucide-react"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
     DropdownMenu,
@@ -9,9 +9,11 @@ import {
     DropdownMenuItem,
     DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { GameDetailsDialog } from "@/components/game-details-dialog"
 import { getGameIconUrl, DEFAULT_GAME_ICON } from "@/lib/game-assets"
 import { formatElapsedTime } from "@/lib/format-time"
+import { formatDuration } from "@/lib/stats"
+import { getWindowsExecutables, STEAM_TARGET } from "@/lib/run-target"
+import { useNow } from "@/lib/use-now"
 
 export interface Executable {
     name: string
@@ -21,9 +23,10 @@ export interface Executable {
 export interface Game {
     id: string
     name: string
-    icon_hash: string
+    icon_hash?: string | null
     executables?: Executable[] | null
     aliases?: string[] | null
+    steam_app_id?: number | null
 }
 
 interface GameCardProps {
@@ -32,15 +35,39 @@ interface GameCardProps {
     isLoading: boolean
     isFavorite: boolean
     startTime?: number
-    /** Wall clock tick from the app shell; updates ~1s while any game is running. */
-    uiNow: number
-    autoStopEnabled?: boolean
-    autoStopMinutes?: number
+    /** When auto-stop ends this session; null keeps it running. */
+    stopAt?: number | null
+    /** Total recorded playtime in ms */
+    playtime?: number
     isCustom?: boolean
     onStart: (game: Game, selectedExecutable?: string) => void
     onStop: (gameId: string) => void
     onToggleFavorite: (gameId: string) => void
     onDelete?: (gameId: string) => void
+    /** Add minutes to the timer, or null to remove it. */
+    onExtend: (gameId: string, minutes: number | null) => void
+    onOpenDetails: (game: Game) => void
+}
+
+// Only these two read the clock; the rest of the card stays still while a game runs.
+function Elapsed({ since }: { since: number }) {
+    return <>{formatElapsedTime(Math.max(0, useNow() - since))}</>
+}
+
+function Countdown({ startTime, stopAt }: { startTime: number; stopAt: number }) {
+    const { t } = useTranslation()
+    const now = useNow()
+    const progress = Math.min(1, Math.max(0, (now - startTime) / (stopAt - startTime)))
+    return (
+        <>
+            <div className="flex-1 h-1.5 rounded-full bg-muted overflow-hidden">
+                <div className="h-full origin-left rounded-full bg-primary" style={{ transform: `scaleX(${progress})` }} />
+            </div>
+            <span className="text-xs text-muted-foreground whitespace-nowrap tabular-nums">
+                {t("timer.left", { time: formatElapsedTime(Math.max(0, stopAt - now)) })}
+            </span>
+        </>
+    )
 }
 
 export function GameCard({
@@ -49,46 +76,23 @@ export function GameCard({
     isLoading,
     isFavorite,
     startTime,
-    uiNow,
-    autoStopEnabled = true,
-    autoStopMinutes = 15,
+    stopAt = null,
+    playtime = 0,
     isCustom = false,
     onStart,
     onStop,
     onToggleFavorite,
     onDelete,
+    onExtend,
+    onOpenDetails,
 }: GameCardProps) {
     const { t } = useTranslation()
-    const [detailsOpen, setDetailsOpen] = useState(false)
-    const [imgLoaded, setImgLoaded] = useState(false)
     const [copied, setCopied] = useState(false)
-    const autoStopFired = useRef(false)
-    const autoStopMs = autoStopMinutes * 60 * 1000
 
-    const elapsed =
-        isRunning && startTime != null
-            ? Math.max(0, uiNow - startTime)
-            : 0
-
-    useEffect(() => {
-        autoStopFired.current = false
-    }, [isRunning, startTime])
-
-    useEffect(() => {
-        if (!isRunning || !startTime || !autoStopEnabled) return
-        if (autoStopFired.current) return
-        if (elapsed < autoStopMs) return
-        autoStopFired.current = true
-        onStop(game.id)
-    }, [isRunning, startTime, autoStopEnabled, autoStopMs, elapsed, game.id, onStop])
-
-    const progress = Math.min((elapsed / autoStopMs) * 100, 100)
-    const timerLabel = `${String(autoStopMinutes).padStart(2, "0")}:00`
-
-    const win32Executables = (game.executables || []).filter(
-        (exe) => exe.os === "win32" && !exe.name.startsWith(">")
-    )
-    const hasMultipleExecutables = win32Executables.length > 1
+    const win32Executables = getWindowsExecutables(game)
+    const hasSteam = game.steam_app_id != null
+    const steamOnly = hasSteam && win32Executables.length === 0
+    const hasRunOptions = win32Executables.length > 1 || (hasSteam && win32Executables.length > 0)
 
     const handleCopyId = () => {
         navigator.clipboard.writeText(game.id).then(() => {
@@ -98,41 +102,34 @@ export function GameCard({
     }
 
     return (
-        <>
             <div
-                className={`flex items-center gap-4 p-3 rounded-lg border transition-colors overflow-hidden animate-in fade-in-0 slide-in-from-bottom-1 duration-150 max-sm:gap-2 max-sm:p-2 ${
+                className={`flex items-center gap-4 p-3 rounded-lg border transition-colors overflow-hidden max-sm:gap-2 max-sm:p-2 ${
                     isRunning
                         ? "border-green-500/50 bg-green-500/10 hover:bg-green-500/15"
                         : isFavorite
                             ? "border-yellow-500/50 bg-yellow-500/17 hover:bg-yellow-500/25"
-                            : "border-border/50 bg-card/50 backdrop-blur-sm hover:bg-accent/30"
+                            : "border-border/50 bg-card/50 hover:bg-accent/30"
                 }`}
             >
                 {/* Game icon — click opens details */}
                 <button
-                    onClick={() => setDetailsOpen(true)}
+                    onClick={() => onOpenDetails(game)}
                     className="relative h-14 w-14 shrink-0 overflow-hidden rounded-md bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring group max-sm:h-11 max-sm:w-11"
                     aria-label={t("gameDetails.open", { name: game.name })}
                 >
-                    {/* Skeleton shown until image loads */}
-                    {!imgLoaded && (
-                        <div className="absolute inset-0 bg-muted animate-pulse rounded-md" />
-                    )}
                     <img
                         src={getGameIconUrl(game, 64)}
                         alt={game.name}
                         loading="lazy"
                         decoding="async"
-                        className={`object-cover w-full h-full transition-opacity duration-200 ${imgLoaded ? "opacity-100" : "opacity-0"}`}
-                        onLoad={() => setImgLoaded(true)}
+                        className="object-cover w-full h-full"
                         onError={(e) => {
                             ;(e.target as HTMLImageElement).src = DEFAULT_GAME_ICON
-                            setImgLoaded(true)
                         }}
                     />
                     {isRunning ? (
                         <div className="absolute inset-0 flex items-center justify-center bg-green-500/20">
-                            <div className="w-3 h-3 bg-green-500 rounded-full animate-pulse" />
+                            <div className="w-3 h-3 bg-green-500 rounded-full" />
                         </div>
                     ) : (
                         <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -145,7 +142,7 @@ export function GameCard({
                     <div className="flex items-center gap-2 min-w-0">
                         {/* Game name — click opens details */}
                         <button
-                            onClick={() => setDetailsOpen(true)}
+                            onClick={() => onOpenDetails(game)}
                             className="font-medium text-foreground truncate min-w-0 text-left hover:underline focus:outline-none focus-visible:underline max-sm:text-sm"
                             aria-label={t("gameDetails.open", { name: game.name })}
                         >
@@ -156,16 +153,26 @@ export function GameCard({
                                 {t("gameCard.custom")}
                             </span>
                         )}
-                        {isRunning && (
-                            <span className="text-xs px-1.5 py-0.5 rounded bg-green-500/20 text-green-500 font-medium whitespace-nowrap shrink-0 max-sm:text-[10px] max-sm:px-1">
-                                {formatElapsedTime(elapsed)}
+                        {steamOnly && (
+                            <Tooltip>
+                                <TooltipTrigger asChild>
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded border border-border text-muted-foreground font-medium whitespace-nowrap shrink-0">
+                                        Steam
+                                    </span>
+                                </TooltipTrigger>
+                                <TooltipContent side="top">{t("gameCard.steamOnly")}</TooltipContent>
+                            </Tooltip>
+                        )}
+                        {isRunning && startTime != null && (
+                            <span className="tabular-nums text-xs px-1.5 py-0.5 rounded bg-green-500/20 text-green-500 font-medium whitespace-nowrap shrink-0 max-sm:text-[10px] max-sm:px-1">
+                                <Elapsed since={startTime} />
                             </span>
                         )}
                     </div>
 
                     {/* ID row with copy button */}
                     <div className="flex items-center gap-1 group/id">
-                        <span className="text-xs text-muted-foreground font-mono">
+                        <span className="text-xs text-muted-foreground font-mono truncate">
                             {t("gameCard.id")}: {game.id}
                         </span>
                         <Tooltip>
@@ -185,48 +192,77 @@ export function GameCard({
                                 {copied ? t("gameCard.copied") : t("gameCard.copyId")}
                             </TooltipContent>
                         </Tooltip>
+                        {playtime >= 60_000 && !isRunning && (
+                            <span className="ml-1 text-xs text-muted-foreground whitespace-nowrap">
+                                {t("gameCard.played", { time: formatDuration(playtime) })}
+                            </span>
+                        )}
                     </div>
 
                     {isRunning && (
                         <div className="mt-1.5 flex items-center gap-2">
-                            <div className="flex-1 h-1.5 rounded-full bg-muted/50 overflow-hidden">
-                                <div
-                                    className={`h-full rounded-full transition-all duration-1000 ease-linear ${
-                                        progress >= 100 ? "bg-green-500" : "bg-primary"
-                                    }`}
-                                    style={{ width: `${progress}%` }}
-                                />
-                            </div>
-                            {autoStopEnabled ? (
-                                <span className="text-[10px] text-muted-foreground whitespace-nowrap shrink-0">
-                                    {formatElapsedTime(elapsed)} / {timerLabel}
-                                </span>
+                            {stopAt != null && startTime != null ? (
+                                <>
+                                    <Countdown startTime={startTime} stopAt={stopAt} />
+                                    <Tooltip>
+                                        <TooltipTrigger asChild>
+                                            <button
+                                                onClick={() => onExtend(game.id, 15)}
+                                                className="flex h-6 items-center gap-1 rounded px-1.5 text-xs font-medium hover:bg-foreground/10 focus-visible:outline-2 focus-visible:outline-primary"
+                                                aria-label={t("timer.extend")}
+                                            >
+                                                <TimerReset className="h-3.5 w-3.5" />+15
+                                            </button>
+                                        </TooltipTrigger>
+                                        <TooltipContent side="top">{t("timer.extend")}</TooltipContent>
+                                    </Tooltip>
+                                    <Tooltip>
+                                        <TooltipTrigger asChild>
+                                            <button
+                                                onClick={() => onExtend(game.id, null)}
+                                                className="flex h-6 w-6 items-center justify-center rounded hover:bg-foreground/10 focus-visible:outline-2 focus-visible:outline-primary"
+                                                aria-label={t("timer.keep")}
+                                            >
+                                                <InfinityIcon className="h-3.5 w-3.5" />
+                                            </button>
+                                        </TooltipTrigger>
+                                        <TooltipContent side="top">{t("timer.keep")}</TooltipContent>
+                                    </Tooltip>
+                                </>
                             ) : (
-                                <span className="text-[10px] text-muted-foreground whitespace-nowrap shrink-0">
-                                    {formatElapsedTime(elapsed)}
-                                </span>
+                                <span className="text-xs text-muted-foreground">{t("timer.untilStopped")}</span>
                             )}
                         </div>
                     )}
                 </div>
 
-                <Tooltip>
-                    <TooltipTrigger asChild>
-                        <Button
-                            size="icon"
-                            variant="ghost"
-                            className="shrink-0 h-8 w-8"
-                            onClick={() => isCustom ? onDelete?.(game.id) : onToggleFavorite(game.id)}
-                            aria-label={
-                                isCustom
-                                    ? t("gameCard.deleteCustom")
-                                    : isFavorite ? t("favorites.remove") : t("favorites.add")
-                            }
-                            aria-pressed={isCustom ? undefined : isFavorite}
-                        >
-                            {isCustom ? (
-                                <Trash2 className="h-4 w-4 text-muted-foreground hover:text-destructive transition-colors" />
-                            ) : (
+                <div className="flex shrink-0">
+                    {isCustom && (
+                        <Tooltip>
+                            <TooltipTrigger asChild>
+                                <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                                    onClick={() => onDelete?.(game.id)}
+                                    aria-label={`${t("gameCard.deleteCustom")}: ${game.name}`}
+                                >
+                                    <Trash2 className="h-4 w-4" />
+                                </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="top">{t("gameCard.deleteCustom")}</TooltipContent>
+                        </Tooltip>
+                    )}
+                    <Tooltip>
+                        <TooltipTrigger asChild>
+                            <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-8 w-8"
+                                onClick={() => onToggleFavorite(game.id)}
+                                aria-label={t(isFavorite ? "favorites.remove" : "favorites.add")}
+                                aria-pressed={isFavorite}
+                            >
                                 <Star
                                     className={`h-4 w-4 transition-colors ${
                                         isFavorite
@@ -234,22 +270,17 @@ export function GameCard({
                                             : "text-muted-foreground hover:text-yellow-500"
                                     }`}
                                 />
-                            )}
-                        </Button>
-                    </TooltipTrigger>
-                    <TooltipContent side="top">
-                        {isCustom
-                            ? t("gameCard.deleteCustom")
-                            : isFavorite ? t("favorites.remove") : t("favorites.add")
-                        }
-                    </TooltipContent>
-                </Tooltip>
+                            </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="top">{t(isFavorite ? "favorites.remove" : "favorites.add")}</TooltipContent>
+                    </Tooltip>
+                </div>
 
                 <div className="flex shrink-0">
                     <Button
                         size="sm"
                         onClick={() => isRunning ? onStop(game.id) : onStart(game)}
-                        className={`shrink-0 ${!isRunning && hasMultipleExecutables ? "rounded-r-none" : ""}`}
+                        className={`shrink-0 ${!isRunning && hasRunOptions ? "rounded-r-none" : ""}`}
                         variant={isRunning ? "destructive" : "default"}
                         disabled={isLoading}
                         aria-label={isRunning ? `${t("actions.stop")} ${game.name}` : `${t("actions.run")} ${game.name}`}
@@ -263,7 +294,7 @@ export function GameCard({
                         )}
                         {isRunning ? t("actions.stop") : t("actions.run")}
                     </Button>
-                    {!isRunning && hasMultipleExecutables && (
+                    {!isRunning && hasRunOptions && (
                         <DropdownMenu>
                             <DropdownMenuTrigger asChild>
                                 <Button
@@ -286,13 +317,18 @@ export function GameCard({
                                         {exe.name}
                                     </DropdownMenuItem>
                                 ))}
+                                {hasSteam && (
+                                    <DropdownMenuItem
+                                        onClick={() => onStart(game, STEAM_TARGET)}
+                                        className="text-xs cursor-pointer"
+                                    >
+                                        {t("gameCard.runViaSteam")}
+                                    </DropdownMenuItem>
+                                )}
                             </DropdownMenuContent>
                         </DropdownMenu>
                     )}
                 </div>
             </div>
-
-            <GameDetailsDialog game={game} open={detailsOpen} onOpenChange={setDetailsOpen} />
-        </>
     )
 }
